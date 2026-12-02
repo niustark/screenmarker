@@ -1137,7 +1137,24 @@ unsafe fn finish_fade(hwnd: HWND) {
     if FADE_COLLAPSE_AFTER {
         FADE_COLLAPSE_AFTER = false;
         peek_finish_now(hwnd);
+        // 亮相到点自动缩回收纳图标 —— 这也是一次「收纳」，同样要把大块内存还回去
+        release_idle_memory();
     }
+}
+
+/// 收进主图标（或自动缩回收纳态）之后统一在这里还内存。
+///
+/// 此时画面已经提交给合成器，画布不再需要重绘：
+///   · 整屏帧缓冲（3072×1728 ≈ 20MB）—— 展开时 repaint() 会按需重建，几十毫秒
+///   · 放大镜底片（≈5MB）—— 只在图上没有放大镜时才丢，有的话它是镜内显示的内容
+///   · 最后把工作集页换出，任务管理器上的数字立刻掉一截（和按 Esc 退出的观感一致）
+unsafe fn release_idle_memory() {
+    let canvas = HWND(TOOLBAR_CANVAS as *mut _);
+    if canvas.is_invalid() || !IsWindowVisible(canvas).as_bool() {
+        // 画布根本没显示（整体退出标注那条路），canvas 那边已经自己释放过了
+        return;
+    }
+    canvas::release_idle_memory();
 }
 
 // ---------- 窗口过程 ----------
@@ -1454,10 +1471,18 @@ unsafe extern "system" fn toolbar_wndproc(
 
 unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppState>) {
     let canvas_hwnd = HWND(TOOLBAR_CANVAS as *mut _);
+    // 用户已经在点工具条了：还没到点的「右 Ctrl 延迟收起」作废，
+    // 否则刚选好工具 360ms 后工具条会自己收起来
+    canvas::cancel_collapse_timer();
     match act {
         Action::Tool(t) => {
             // 切工具前先把半截折线收掉，免得它一直挂在画面上
             canvas::finalize_pending();
+            // 正在写的文字框必须先显式提交：工具条是 NOACTIVATE，点它不会让
+            // 输入框失焦（收不到 WM_KILLFOCUS），不关的话输入框会一直留在屏幕上，
+            // 它对应的那条 Text 图元也还是空字符串 —— 用户看到的就是「切了工具，
+            // 屏幕上多出一个空文字框」。水印框仍走下面的 cancel 分支。
+            crate::textedit::commit_text_open();
             let prev_tool = (*state_ptr).borrow().tool;
             // 水印按钮是「开关」，不是普通工具：
             //   没开 → 打开并弹框（预填上次文字）
@@ -1480,6 +1505,10 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
             if prev_tool == Tool::Watermark && tool != Tool::Watermark {
                 crate::textedit::cancel_watermark_open();
             }
+            // 兜底：把「内容为空」的文字图元扫掉。提交失败、输入框被异常销毁
+            // 等路径会留下一条 text 为空的 Text，选中时照样画虚线框和手柄，
+            // 看着就像一个多出来的空文字框。
+            canvas::drop_empty_text();
             // 切到另一个绘制工具 = 开始画新东西，上一张图的「生成即选中」
             // 编辑态到此结束。否则在新工具里点中旧图元会被当成「拖走旧图元」，
             // 连画一个压在它上面的新图形都做不到。
@@ -1532,23 +1561,31 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
             st.number_counter = 0;
             drop(st);
             canvas::reset_shape_indices();
+            // 图元清光了，放大镜底片也放掉
+            canvas::drop_snapshot();
         }
         Action::Select => {
             // 只进不退：点它一定是"进入选择模式并显示画布"，
             // 再点一次就退出的话，屏幕上的图案会突然消失（之前就是这个体验）
             canvas::finalize_pending();
+            crate::textedit::commit_text_open();
             let prev_tool = (*state_ptr).borrow().tool;
             (*state_ptr).borrow_mut().tool = Tool::Select;
             if prev_tool == Tool::Watermark {
                 crate::textedit::cancel_watermark_open();
             }
+            canvas::drop_empty_text();
             if !canvas_hwnd.is_invalid() {
                 canvas::show_canvas(canvas_hwnd);
                 raise_above_canvas(hwnd);
             }
         }
     }
-    if !canvas_hwnd.is_invalid() {
+    // 点主图标 = 刚收进主图标，画面已经提交过了，别再整屏重绘一次：
+    // repaint_global → repaint → ensure_frame 会把刚 release_frame() 掉的
+    // 20MB 帧缓冲立刻重建回来，于是"收纳后内存没降"。
+    // （收起分支里如果切了 tool，自己已经重绘过一次，不需要这里补。）
+    if !canvas_hwnd.is_invalid() && !matches!(act, Action::Main) {
         canvas::repaint_global();
     }
     InvalidateRect(hwnd, None, true);
@@ -1664,6 +1701,9 @@ unsafe fn toggle_expanded(hwnd: HWND) {
         crate::textedit::cancel_watermark_open();
         // 正在打字就先提交（输入框是普通窗口，关掉它键盘焦点才真的还回去）
         crate::textedit::commit_open();
+        // 收起工具条也要扫一遍空文字图元：点工具条按钮不会让输入框失焦，
+        // 收起这条路径同样可能把「还没写字的空文字框」留在画面上。
+        canvas::drop_empty_text();
 
         // 收纳 = 不再「正在画某个图形」。
         // 画面留着（用户要能看到自己画的东西），工具切到 None：
@@ -1693,6 +1733,9 @@ unsafe fn toggle_expanded(hwnd: HWND) {
         crate::cursor::apply(Tool::None);
         // 收纳完把键盘焦点还给光标底下那个程序（我们不该占着前台）
         canvas::release_focus();
+
+        // 收进主图标 = 画布不再需要重绘，把大块内存还回去
+        release_idle_memory();
     }
     InvalidateRect(hwnd, None, true);
 }

@@ -47,9 +47,16 @@ static mut DEL_OWNED_BY_US: bool = false;
 // RCTRL_LAST   —— 上一次「单独按下右 Ctrl」的时间戳（0 = 没有待配对的一击）
 // RCTRL_TOGGLED—— 那一击是否真的切换过工具条；穿透态下单击不切换，
 //                 双击时就不能盲目回滚，否则会凭空把工具条状态改一次。
-const RCTRL_DBL_MS: u32 = 360;
+//
+// RCTRL_FIRST_EXPANDED —— 这一对按下的「第一下」之前，工具条是否处于展开态。
+// 双击清屏只在展开态才允许：收纳态 / 穿透态下用户连按两下，
+// 多半是「第一下没看到反应，又补了一下」，以前会顺手把画的内容全清掉。
+// 注意不能到第二下时再查 is_expanded()：第一下已经切过工具条，
+// 那时读到的已经是切换后的状态，判断必然错。
+pub const RCTRL_DBL_MS: u32 = 360;
 static mut RCTRL_LAST: u32 = 0;
 static mut RCTRL_TOGGLED: bool = false;
+static mut RCTRL_FIRST_EXPANDED: bool = false;
 
 /// 由画布 / 工具条的窗口过程在收到鼠标按下（或右键抬起）时调用。
 pub fn note_our_window_clicked() {
@@ -69,6 +76,8 @@ pub const HOOK_DELETE: usize = 3;
 pub const HOOK_WHEEL: usize = 4;
 /// 双击右侧 Ctrl → 快速清屏
 pub const HOOK_CLEAR: usize = 5;
+/// 展开态单击右侧 Ctrl → 延迟收起（等 360ms 看是不是双击清屏）
+pub const HOOK_COLLAPSE_LATER: usize = 6;
 
 #[inline]
 unsafe fn post_action(hwnd: HWND, action: usize, param: isize) {
@@ -80,7 +89,12 @@ unsafe fn post_action(hwnd: HWND, action: usize, param: isize) {
 /// 由画布窗口过程调用：执行钩子判定出的动作。
 pub fn dispatch(action: usize, param: isize) {
     match action {
-        HOOK_TOGGLE => crate::toolbar::toggle_collapse(),
+        HOOK_TOGGLE => {
+            // 点主图标 / 收纳态单点展开时，把还没到点的「延迟收起」撤掉，
+            // 免得刚展开又被那个定时器收回去
+            crate::canvas::cancel_collapse_timer();
+            crate::toolbar::toggle_collapse();
+        }
         HOOK_ESC => unsafe {
             // 水印开着、且我们自己的输入框已经关掉 → Esc = 一键关水印。
             //
@@ -109,12 +123,11 @@ pub fn dispatch(action: usize, param: isize) {
                 crate::toolbar::adjust_width(if up { 1.0 } else { -1.0 });
             }
         }
+        HOOK_COLLAPSE_LATER => crate::canvas::arm_collapse_timer(),
         HOOK_CLEAR => {
-            // 双击的第一下已经切换过工具条（param=1）时再切一次回滚，
-            // 让「双击清屏」不附带改变展开/收纳状态。
-            if param != 0 {
-                crate::toolbar::toggle_collapse();
-            }
+            // 双击清屏。第一下按下的那次「收起」还挂在定时器上没执行，
+            // 这里撤掉它 —— 工具条全程保持展开，不会先收再展地闪一下。
+            crate::canvas::cancel_collapse_timer();
             crate::canvas::clear_all();
         }
         _ => {}
@@ -283,45 +296,62 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
 
-        // 右侧 Ctrl：单击 = 收纳 / 展开工具条；双击 = 快速清屏。
+        // 右侧 Ctrl：单击 = 收纳 / 展开工具条；双击 = 快速清屏（仅展开态）。
         // 与空格不同，右 Ctrl 是修饰键，本身不会往输入框里输入字符，
         // 所以不需要 keyboard_owned_by_edit() 让路；但要防止它作为 Ctrl+C/V
         // 等组合键的一部分误触发 —— 只有「单独按下」才算数。
         if is_down && kb.vkCode == VK_RCTRL && !state_ptr.is_null() {
             // 组合键判定：其它修饰键（Shift/Alt/左Ctrl/Win）按下就不算。
-            // 穿透态只限制「单击切换工具条」，不限制双击清屏 ——
-            // 画完收起工具条后画面上还留着图案，也应该能一键清掉。
+            // 单击在**任何状态**下都要生效（含穿透态）：收纳态本身就是穿透的，
+            // 以前那道 is_click_through() 闸门会把「收纳态按右 Ctrl 展开」整个挡掉，
+            // 于是能否唤起工具条取决于上一次是怎么收起的（右 Ctrl 收起能唤起、
+            // 右键退出/Esc 收起就唤不起）—— 这正是「有时候弹不出工具条」的成因。
             let no_mods = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0
                 && (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) == 0
                 && (GetAsyncKeyState(VK_LCONTROL.0 as i32) as u16 & 0x8000) == 0
                 && (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) == 0
                 && (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) == 0;
             let fresh = is_fresh(SPACE_LATCH, SPACE_LAST, kb.time);
-            SPACE_LAST = kb.time;
             if !no_mods {
                 // 组合键中的右侧 Ctrl 不属于我们：不碰工具条，也不更新闩锁。
                 SPACE_LATCH = false;
                 RCTRL_LAST = 0;
                 RCTRL_TOGGLED = false;
+                RCTRL_FIRST_EXPANDED = false;
             } else if fresh {
+                // 只有「判定为新手势」才推进时间戳。以前这行在判定之前就写，
+                // 一旦 keyup 被系统吞掉（钩子超时），闩锁卡在 true，而每次
+                // 被忽略的按下又把 SPACE_LAST 刷新一遍 → 800ms 兜底永远到不了，
+                // 必须停手静置一会儿才能恢复，也就是「狂按没反应，隔一会儿又好了」。
+                SPACE_LAST = kb.time;
                 SPACE_LATCH = true;
                 let has_prev = RCTRL_LAST != 0;
                 let dbl = has_prev && kb.time.wrapping_sub(RCTRL_LAST) <= RCTRL_DBL_MS;
                 if dbl {
                     RCTRL_LAST = 0;
-                    let toggled = RCTRL_TOGGLED;
-                    RCTRL_TOGGLED = false;
-                    // 真正的清屏（整屏重绘）投给窗口过程异步执行。
-                    post_action(canvas_hwnd, HOOK_CLEAR, toggled as isize);
+                    // 只有「这一对按下的第一下之前就是展开态」才允许清屏：
+                    // 收纳 / 穿透态连按两下基本是「一下没看见反应又补了一下」，
+                    // 不该把画面清掉（第一下已经把工具条展开了，用户要的就是这个）。
+                    let allow_clear = RCTRL_FIRST_EXPANDED;
+                    RCTRL_FIRST_EXPANDED = false;
+                    if allow_clear {
+                        // 展开态双击 = 清屏，并且保持展开（不起收起定时器）
+                        post_action(canvas_hwnd, HOOK_CLEAR, 0);
+                    }
                 } else {
-                    // 单击立即切换，不给它加双击等待延迟（高频操作，延迟会明显发钝）。
-                    // 代价是双击的第一下已经切过一次工具条，清屏时按 param 回滚。
-                    let can_toggle = !crate::canvas::is_click_through();
-                    if can_toggle {
+                    // 展开态单击：不立刻收起，交给画布窗口起 360ms 定时器。
+                    // 这期间来第二下 → 双击清屏、撤掉定时器，工具条一动不动；
+                    // 超时没人再按 → 才真的收起。
+                    // 收纳 / 穿透态单击：立刻展开，这条是高频路径不能加延迟。
+                    let expanded =
+                        crate::toolbar::is_expanded() && !crate::canvas::is_click_through();
+                    RCTRL_FIRST_EXPANDED = expanded;
+                    if expanded {
+                        post_action(canvas_hwnd, HOOK_COLLAPSE_LATER, 0);
+                    } else {
                         post_action(canvas_hwnd, HOOK_TOGGLE, 0);
                     }
                     RCTRL_LAST = kb.time;
-                    RCTRL_TOGGLED = can_toggle;
                 }
             }
         }
@@ -329,8 +359,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // Esc：收起画布并退出当前工具（输入文字时交给输入框自己处理）
         if is_down && kb.vkCode == VK_ESCAPE && !state_ptr.is_null() {
             let fresh = is_fresh(ESC_LATCH, ESC_LAST, kb.time);
-            ESC_LAST = kb.time;
             if fresh {
+                ESC_LAST = kb.time;
                 ESC_LATCH = true;
                 // Esc = 整体退出标注（画布收起、工具条收回主图标），图形留着。
                 // 是否让给输入框在窗口过程里判断（要跨进程查询，不能放进钩子）。
@@ -351,8 +381,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             && !state_ptr.is_null()
         {
             let fresh = is_fresh(DEL_LATCH, DEL_LAST, kb.time);
-            DEL_LAST = kb.time;
             if fresh {
+                DEL_LAST = kb.time;
                 DEL_LATCH = true;
                 let ours = DEL_OWNED_BY_US && !crate::textedit::is_typing();
                 // 吞键必须在钩子回调里同步决定，所以只做「本地轻量判定」：

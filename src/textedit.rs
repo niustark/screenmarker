@@ -27,6 +27,7 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, VK_ESCAPE, VK_MENU, VK_RETURN,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static mut TE_STATE_PTR: usize = 0;
@@ -105,6 +106,8 @@ static mut TE_MODE: Mode = Mode::Text;
 // 打开时刻：刚弹出时窗口还没拿到焦点，容易被随后的鼠标抬起「打到失焦」，
 // 所以 300ms 内的失焦一律忽略。
 static mut TE_OPEN_AT: Option<std::time::Instant> = None;
+/// 上次收缩工作集的时间（文字框关掉时限流用）
+static mut TE_TRIM_AT: Option<std::time::Instant> = None;
 // EDIT 控件原来的窗口过程（子类化后要转调它）
 static mut EDIT_OLD_PROC: isize = 0;
 
@@ -444,6 +447,25 @@ unsafe fn commit_and_close(hwnd: HWND) {
     }
     TE_CLOSING = false;
     TE_CANCEL = false;
+
+    // 文字框这一来一回会在进程里留下不少「用过但暂时不再用」的页面：
+    // 焦点进入 EDIT 时系统会把 IME / Text Services（msctf 那一套）加载进来，
+    // 加上输入框自身的窗口、字体、GDI+ 缓存 —— 关掉之后它们不会自动还回去，
+    // 用户看到的就是「点开文字工具内存跳一截，关掉也不降」。
+    // 这里让系统把工作集里闲置的页面换出去：任务管理器里的数字立刻回落，
+    // 私有提交不变、也不丢任何状态，下次用到再换回来（几毫秒）。
+    // 限流 5 秒：连续写好几处文字时不必每关一次就抖一下。
+    let now = std::time::Instant::now();
+    let due = match TE_TRIM_AT {
+        None => true,
+        Some(t) => now.duration_since(t).as_millis() >= 5000,
+    };
+    if due {
+        TE_TRIM_AT = Some(now);
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 }
 
 /// 输入框开着就直接提交并关掉（收纳工具条时用：键盘焦点要还回去）
@@ -453,6 +475,23 @@ pub fn commit_open() {
             return;
         }
         if !IsWindow(TE_HWND).as_bool() {
+            return;
+        }
+        commit_and_close(TE_HWND);
+    }
+}
+
+/// 只提交「普通文字」输入框；水印框留给 cancel_watermark_open()。
+///
+/// 切工具 / 点别的按钮时调用。工具条是 WS_EX_NOACTIVATE，点它不会让输入框
+/// 失焦（te_wndproc 收不到 WM_KILLFOCUS），不显式关的话输入框会一直留着，
+/// 而它持有的那条 Shape::Text 还是空字符串 —— 屏幕上就成了「一个空文字框」。
+pub fn commit_text_open() {
+    unsafe {
+        if TE_CLOSING || TE_HWND.is_invalid() || !IsWindow(TE_HWND).as_bool() {
+            return;
+        }
+        if TE_MODE != Mode::Text {
             return;
         }
         commit_and_close(TE_HWND);

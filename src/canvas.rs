@@ -26,6 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 pub static mut CANVAS_STATE_PTR: usize = 0;
 // 工具条句柄：画布显示时必须插到它「下面」，否则全屏画布会盖住工具条，
@@ -58,14 +59,29 @@ static mut STATE_RC: Option<Rc<RefCell<AppState>>> = None;
 // 进入任何绘制工具、或画布被重新激活绘图时，穿透关掉。
 static mut CLICK_THROUGH: bool = false;
 
-// ---------- 整屏快照（放大镜的「底片」） ----------
+// ---------- 放大镜的「底片」 ----------
 /// 放大镜要显示「画布下面的真实画面」，而画布本身盖在上面。
-/// 每次重绘都藏窗口再截图会闪，所以进放大镜时抓一张整屏快照存着，
-/// 之后所有取样都从这张图里取。
-static mut SNAP: *const (Vec<u8>, i32, i32) = ptr::null();
+/// 每次重绘都藏窗口再截图会闪，所以抓一张快照存着，之后取样都从它里面取。
+///
+/// 这里以前存的是**整屏**（3072×1728×4 ≈ 20MB），一点开放大镜就凭空多占
+/// 20MB。现在只存「放大镜取样范围 + 一圈余量」那一块，默认半径下只有几百 KB。
+pub struct SnapShot {
+    pub data: Vec<u8>,
+    pub w: i32,
+    pub h: i32,
+    /// 这块像素左上角在屏幕坐标系里的位置
+    pub ox: i32,
+    pub oy: i32,
+}
 
-/// 供 render.rs 取样：返回 (BGRA 数据, 宽, 高)
-pub fn snapshot() -> Option<&'static (Vec<u8>, i32, i32)> {
+static mut SNAP: *const SnapShot = ptr::null();
+/// 上一次抓底片的时间（拖动途中限流用）
+static mut SNAP_AT: Option<Instant> = None;
+/// 防止 capture 内部的 hide/show 递归回到 show_canvas → capture
+static mut IN_CAPTURE: bool = false;
+
+/// 供 render.rs 取样
+pub fn snapshot() -> Option<&'static SnapShot> {
     unsafe {
         if SNAP.is_null() {
             None
@@ -75,12 +91,24 @@ pub fn snapshot() -> Option<&'static (Vec<u8>, i32, i32)> {
     }
 }
 
-fn set_snapshot(v: (Vec<u8>, i32, i32)) {
+fn set_snapshot(v: SnapShot) {
     unsafe {
         if !SNAP.is_null() {
-            drop(Box::from_raw(SNAP as *mut (Vec<u8>, i32, i32)));
+            drop(Box::from_raw(SNAP as *mut SnapShot));
         }
         SNAP = Box::into_raw(Box::new(v));
+        SNAP_AT = Some(Instant::now());
+    }
+}
+
+/// 放掉底片。只在「画布已经隐藏 / 图上已经没有放大镜」时调。
+pub fn drop_snapshot() {
+    unsafe {
+        if !SNAP.is_null() {
+            drop(Box::from_raw(SNAP as *mut SnapShot));
+            SNAP = ptr::null();
+        }
+        SNAP_AT = None;
     }
 }
 
@@ -233,6 +261,11 @@ unsafe extern "system" fn canvas_wndproc(
         repaint_timer_tick(hwnd);
         return LRESULT(0);
     }
+    // 右 Ctrl「延迟收起」到点
+    if msg == WM_TIMER && wparam.0 == COLLAPSE_TIMER_ID {
+        collapse_timer_fire(hwnd);
+        return LRESULT(0);
+    }
     let state_ptr = st_ptr();
     match msg {
         WM_PAINT => {
@@ -338,6 +371,8 @@ unsafe extern "system" fn canvas_wndproc(
             if state_ptr.is_null() {
                 return LRESULT(0);
             }
+            // 已经开始在画布上动手了，还没到点的「右 Ctrl 延迟收起」作废
+            cancel_collapse_timer();
             let p = point_of(lparam);
             crate::dbg::logf!(
                 "canvas 收到按下 p=({:.0},{:.0}) tool={:?}",
@@ -416,10 +451,6 @@ unsafe extern "system" fn canvas_wndproc(
                     SPOT_DRAG = !resize;
                 }
                 Tool::Magnifier => {
-                    // 第一次用放大镜才抓底片；之后整屏快照一直复用
-                    if snapshot().is_none() {
-                        capture_snapshot();
-                    }
                     // 同理：只保留一个圆，按圆周 = 调半径，按别处 = 挪圆心
                     let (idx, resize) = {
                         let mut st = (*state_ptr).borrow_mut();
@@ -462,6 +493,8 @@ unsafe extern "system" fn canvas_wndproc(
                     SELECTED = Some(idx);
                     MAG_RESIZE = resize;
                     MAG_DRAG = !resize;
+                    // 圆心 / 半径刚被改过，底片必须按新几何重抓（局部区域，很快）
+                    ensure_magnifier_snapshot(true);
                 }
                 Tool::Text => {
                     // 先看是不是点在已有文字上：命中就进通用编辑（移动 + 手柄缩放），
@@ -637,6 +670,10 @@ unsafe extern "system" fn canvas_wndproc(
                             }
                         }
                         if changed {
+                            // 底片盖得住就什么都不做（圆心一动，取样框在底片上跟着挪，
+                            // 镜内画面天然是实时的）；只有拖出覆盖范围才补抓，
+                            // 而且 80ms 限流，避免每帧藏一次画布把拖动拖成幻灯片。
+                            ensure_magnifier_snapshot(false);
                             request_repaint(hwnd);
                         }
                     }
@@ -777,6 +814,8 @@ unsafe extern "system" fn canvas_wndproc(
                 Tool::Magnifier => {
                     MAG_DRAG = false;
                     MAG_RESIZE = false;
+                    // 松手后按最终位置重抓一块，保证镜内画面是真的
+                    ensure_magnifier_snapshot(true);
                 }
                 Tool::Spotlight => {
                     SPOT_DRAG = false;
@@ -1103,6 +1142,54 @@ const REPAINT_TIMER_ID: usize = 0x534D_5250; // "SMRP"
 static mut LAST_REPAINT: Option<Instant> = None;
 static mut REPAINT_TIMER_ON: bool = false;
 
+// ---------- 右 Ctrl「延迟收起」 ----------
+// 展开态按右 Ctrl 原本立刻收起；但「双击清屏」的第一下也是收起，
+// 于是清屏会先闪一下（收起→又展开）再清屏。改成按下先起一个定时器：
+// 360ms 内来了第二下就取消这次收起、直接清屏（工具条全程不动），
+// 超时没人再按才真的收起。收纳 / 穿透态仍是按下立刻展开，那条路径不加延迟。
+const COLLAPSE_TIMER_ID: usize = 0x534D_5243; // "SMRC"
+static mut COLLAPSE_ARMED: bool = false;
+
+/// 起「延迟收起」定时器（由全局钩子 post 过来，所以一定在窗口过程里执行）
+pub fn arm_collapse_timer() {
+    unsafe {
+        let h = hwnd_of();
+        if h.is_invalid() {
+            // 没窗口就别把动作丢了，直接收起
+            crate::toolbar::toggle_collapse();
+            return;
+        }
+        let _ = KillTimer(h, COLLAPSE_TIMER_ID);
+        // 比双击判定窗口稍长，保证「第二下」一定先到
+        SetTimer(h, COLLAPSE_TIMER_ID, crate::hooks::RCTRL_DBL_MS + 30, None);
+        COLLAPSE_ARMED = true;
+    }
+}
+
+/// 取消还没到点的收起（双击清屏、点工具条、开始在画布上画时都要调）
+pub fn cancel_collapse_timer() {
+    unsafe {
+        if !COLLAPSE_ARMED {
+            return;
+        }
+        COLLAPSE_ARMED = false;
+        let h = hwnd_of();
+        if !h.is_invalid() {
+            let _ = KillTimer(h, COLLAPSE_TIMER_ID);
+        }
+    }
+}
+
+/// 定时器到点：没有第二下来打岔，这次收起才真的执行
+unsafe fn collapse_timer_fire(hwnd: HWND) {
+    let _ = KillTimer(hwnd, COLLAPSE_TIMER_ID);
+    let armed = COLLAPSE_ARMED;
+    COLLAPSE_ARMED = false;
+    if armed {
+        crate::toolbar::toggle_collapse();
+    }
+}
+
 pub fn request_repaint(hwnd: HWND) {
     unsafe {
         let now = Instant::now();
@@ -1161,9 +1248,91 @@ pub fn has_selection() -> bool {
     }
 }
 
+/// 按需创建整屏帧缓冲。画布隐藏时它会被 release_frame() 释放掉，重新显示时
+/// 由 repaint()/show_canvas() 走到这里重建（几十毫秒，用户感知不到）。
+fn ensure_frame() -> bool {
+    unsafe {
+        if FRAME_PTR != 0 {
+            return true;
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        match Frame::new(sw, sh) {
+            Some(f) => {
+                FRAME_PTR = Box::into_raw(Box::new(f)) as usize;
+                crate::dbg::logf!("帧缓冲按需重建 {sw}x{sh}");
+                true
+            }
+            None => {
+                crate::dbg::log("帧缓冲重建失败");
+                false
+            }
+        }
+    }
+}
+
+/// 释放整屏帧缓冲。只在「画布已隐藏、用户退出了标注」时调：
+/// 一块 32 位整屏 DIB 是 宽×高×4（3072×1728 ≈ 20MB），画布不可见时
+/// 它就是纯占内存。Frame 的 Drop 会把 DIB / DC / 屏幕 DC 都还回去。
+pub fn release_frame() {
+    unsafe {
+        if FRAME_PTR == 0 {
+            return;
+        }
+        let p = FRAME_PTR as *mut Frame;
+        FRAME_PTR = 0;
+        drop(Box::from_raw(p));
+        crate::dbg::log("帧缓冲已释放（画布隐藏）");
+    }
+}
+
+/// 画面上还有没有放大镜。收纳工具条后要靠它决定底片能不能丢：
+/// 放大镜还在图上时，底片就是它显示的内容，丢了镜内会变空。
+pub fn has_magnifier() -> bool {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return false;
+    }
+    match unsafe { (*sp).try_borrow() } {
+        Ok(st) => st
+            .shapes
+            .iter()
+            .any(|s| matches!(s, Shape::Magnifier { .. })),
+        // 借不到状态就当有，宁可不放
+        Err(_) => true,
+    }
+}
+
+/// 把工作集还给系统：任务管理器里的内存数会立刻掉下来。
+/// 只是页换出（私有提交不减），下次用到再缺页换回来，代价很小。
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// 「已经收进主图标、画布不会再重绘」之后统一在这里还大块内存。
+///
+/// 必须在**最后一次 repaint 之后**调用 —— repaint() 里的 ensure_frame()
+/// 会把帧缓冲重新建出来，提前调等于白放。
+///   · 整屏帧缓冲（3072×1728 ≈ 20MB）：展开/重绘时按需重建，几十毫秒
+///   · 放大镜底片（≈5MB）：只在图上没有放大镜时才丢，有的话它是镜内显示的内容
+///   · 最后页换出，任务管理器上的数字立刻掉一截（和按 Esc 退出的观感一致）
+pub fn release_idle_memory() {
+    release_frame();
+    if !has_magnifier() {
+        drop_snapshot();
+    }
+    trim_working_set();
+}
+
 pub fn repaint(hwnd: HWND) {
     unsafe {
         LAST_REPAINT = Some(Instant::now());
+        // 帧缓冲是按需重建的（画布隐藏时会被 release_frame 释放）
+        if FRAME_PTR == 0 {
+            ensure_frame();
+        }
         if FRAME_PTR == 0 || hwnd.is_invalid() {
             crate::dbg::log("repaint 跳过：FRAME_PTR=0 或窗口无效");
             return;
@@ -1434,6 +1603,9 @@ pub fn show_canvas(hwnd: HWND) {
             );
         }
     }
+    // 画布马上要显示出来：放大镜的底片如果被释放过、或已经盖不住取样范围，
+    // 先补抓一块（内部有 IN_CAPTURE 递归保护，抓完会再调回这里）
+    ensure_magnifier_snapshot(false);
     repaint(hwnd);
 }
 
@@ -1903,22 +2075,175 @@ fn edit_end(st: &mut AppState) -> Option<usize> {
 
 // ---------- 放大镜 ----------
 
-/// 抓一张整屏快照当放大镜的底片（藏画布 → 截图 → 显画布）
-fn capture_snapshot() {
-    let h = hwnd_of();
-    if h.is_invalid() {
+/// 当前放大镜的取样几何：(圆心, 取样半径 = 半径 / 倍率)
+fn magnifier_target() -> Option<(Point, f32)> {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return None;
+    }
+    let st = unsafe { (*sp).try_borrow().ok()? };
+    let pick = unsafe { SELECTED }
+        .filter(|i| matches!(st.shapes.get(*i), Some(Shape::Magnifier { .. })))
+        .or_else(|| {
+            st.shapes
+                .iter()
+                .rposition(|s| matches!(s, Shape::Magnifier { .. }))
+        })?;
+    match st.shapes.get(pick) {
+        Some(Shape::Magnifier {
+            center,
+            radius,
+            zoom,
+        }) => Some((*center, (*radius / (*zoom).max(1.0)).max(4.0))),
+        _ => None,
+    }
+}
+
+/// 把新抓的图跟旧底片重叠的部分用旧底片盖回去。
+///
+/// 不藏画布直接抓，会把画布上的东西一起截进来（尤其是镜内我们自己的放大图，
+/// 叠起来会变成「镜子里套镜子」）。旧底片是当初藏起画布抓的干净内容，
+/// 又是同一套屏幕绝对坐标，所以重叠处逐行 memcpy 就是真实像素。
+/// 只有「镜内要显示的那一小块」必须干净——外围脏一点无所谓（那部分本来也用不到）。
+unsafe fn patch_with_old(data: &mut [u8], w: i32, h: i32, ox: i32, oy: i32) {
+    if SNAP.is_null() || w <= 0 || h <= 0 {
         return;
     }
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    hide_canvas(h);
-    let cap = capture_screen(0, 0, sw, sh);
-    if let Some((data, w, hh)) = cap {
-        set_snapshot((data, w, hh));
-        crate::dbg::logf!("放大镜快照 {w}x{hh}");
+    let old = &*SNAP;
+    let ix0 = ox.max(old.ox);
+    let iy0 = oy.max(old.oy);
+    let ix1 = (ox + w).min(old.ox + old.w);
+    let iy1 = (oy + h).min(old.oy + old.h);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return;
     }
-    // 快照先存好再显示画布，否则 show_canvas 里的重绘取不到样
-    show_canvas(h);
+    let bpp = 4usize;
+    let row_bytes = (ix1 - ix0) as usize * bpp;
+    let need_len = (w as usize) * (h as usize) * bpp;
+    if data.len() < need_len || old.data.len() < (old.w as usize) * (old.h as usize) * bpp {
+        return;
+    }
+    for y in iy0..iy1 {
+        let d = ((y - oy) as usize * w as usize + (ix0 - ox) as usize) * bpp;
+        let s = ((y - old.oy) as usize * old.w as usize + (ix0 - old.ox) as usize) * bpp;
+        data[d..d + row_bytes].copy_from_slice(&old.data[s..s + row_bytes]);
+    }
+}
+
+/// 抓圆心附近的一块当底片。
+///
+/// 老底片还盖得住「镜内要显示的那一小块」时，**不藏画布**直接抓，
+/// 再用旧底片把脏掉的部分补回来 —— 藏一次画布就是整层闪一下，
+/// 拖动途中按 10Hz 补抓就会变成用户看到的频闪。
+/// 只有超出旧底片覆盖范围才退回「藏画布 → 截图 → 显画布」的老办法。
+/// need = 取样半径 + 余量，实际抓 2*need 见方，并夹在屏幕内。
+fn capture_snapshot_near(center: Point, need: f32, sample: f32) {
+    unsafe {
+        // show_canvas 里也会调 ensure，这里必须挡住递归
+        if IN_CAPTURE {
+            return;
+        }
+        let h = hwnd_of();
+        if h.is_invalid() {
+            return;
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let x0 = ((center.x - need).floor() as i32).clamp(0, (sw - 1).max(0));
+        let y0 = ((center.y - need).floor() as i32).clamp(0, (sh - 1).max(0));
+        let x1 = ((center.x + need).ceil() as i32).clamp(x0 + 1, sw);
+        let y1 = ((center.y + need).ceil() as i32).clamp(y0 + 1, sh);
+
+        // 旧底片盖不盖得住「镜内要显示的那一小块」（圆心 ± 取样半径）？
+        // 盖得住就可以不藏画布抓 —— 脏的那块能用旧底片补回真实像素。
+        let clean_cover = {
+            if SNAP.is_null() {
+                false
+            } else {
+                let s = &*SNAP;
+                let r = sample + 24.0;
+                let cx0 = (center.x - r).floor() as i32;
+                let cy0 = (center.y - r).floor() as i32;
+                let cx1 = (center.x + r).ceil() as i32;
+                let cy1 = (center.y + r).ceil() as i32;
+                s.ox <= cx0 && s.oy <= cy0 && s.ox + s.w >= cx1 && s.oy + s.h >= cy1
+            }
+        };
+
+        IN_CAPTURE = true;
+        if clean_cover {
+            // 不藏画布：省掉「整层闪一下」，拖动补抓也就没有频闪了
+            if let Some((mut data, w, hh)) = capture_screen(x0, y0, x1 - x0, y1 - y0) {
+                patch_with_old(&mut data, w, hh, x0, y0);
+                set_snapshot(SnapShot {
+                    data,
+                    w,
+                    h: hh,
+                    ox: x0,
+                    oy: y0,
+                });
+                crate::dbg::logf!("放大镜底片(免藏) {w}x{hh} @({x0},{y0})");
+            }
+        } else {
+            hide_canvas(h);
+            let cap = capture_screen(x0, y0, x1 - x0, y1 - y0);
+            if let Some((data, w, hh)) = cap {
+                set_snapshot(SnapShot {
+                    data,
+                    w,
+                    h: hh,
+                    ox: x0,
+                    oy: y0,
+                });
+                crate::dbg::logf!("放大镜底片(藏画布) {w}x{hh} @({x0},{y0})");
+            }
+            // 底片先存好再显示画布，否则 show_canvas 里的重绘取不到样
+            show_canvas(h);
+        }
+        IN_CAPTURE = false;
+    }
+}
+
+/// 检查放大镜底片够不够用，不够就补抓。
+///
+/// force=true 无条件重抓（新建 / 移动 / 缩放 / 调倍率之后）；
+/// 否则只在「现有底片没盖住取样范围」时才抓，而且拖动途中限流 120ms，
+/// 避免每一帧都藏一次画布。
+pub fn ensure_magnifier_snapshot(force: bool) {
+    let Some((center, half)) = magnifier_target() else {
+        return;
+    };
+    // 余量：底片是「屏幕绝对坐标」，只要盖得住，拖动时镜内画面就是实时的
+    // （圆心一动，取样框就在底片上跟着挪，不需要重抓）。
+    // 所以余量给足 —— 默认档位也能覆盖 500 多像素的拖动，
+    // 最大 1200×1200 像素（≈5.5MB），比原来的整屏 20MB 还是小得多。
+    let pad = (half * 1.2).clamp(500.0, 600.0);
+    let need = (half + pad).min(600.0).max(half);
+    unsafe {
+        if !force {
+            // 拖动途中补抓要限流：一次补抓 = 藏画布 + GetDIBits + 重绘，
+            // 每帧都来必然卡顿。80ms 大约 12fps，画面跟手但不至于抖。
+            if let Some(t) = SNAP_AT {
+                if t.elapsed().as_millis() < 80 {
+                    return;
+                }
+            }
+        }
+        let covered = if SNAP.is_null() {
+            false
+        } else {
+            let s = &*SNAP;
+            let x0 = (center.x - need).floor() as i32;
+            let y0 = (center.y - need).floor() as i32;
+            let x1 = (center.x + need).ceil() as i32;
+            let y1 = (center.y + need).ceil() as i32;
+            s.ox <= x0 && s.oy <= y0 && s.ox + s.w >= x1 && s.oy + s.h >= y1
+        };
+        if covered && !force {
+            return;
+        }
+    }
+    capture_snapshot_near(center, need, half);
 }
 
 /// 删除第 i 个图元，并同步修正所有指向 `shapes` 的下标。
@@ -1962,6 +2287,40 @@ pub fn remove_shape(st: &mut AppState, i: usize) -> bool {
     }
     textedit::shift_shape_index(i);
     true
+}
+
+/// 清掉所有「内容为空」的文字图元。
+///
+/// 文字工具点一下会**先**插入一个空的 Shape::Text、随后才弹输入框；正常路径由
+/// commit_and_close 在提交时把它删掉（text.trim().is_empty() → remove_shape）。
+/// 但只要输入框的关闭没走到 commit —— 点工具条切工具（工具条是 NOACTIVATE，
+/// 点它不夺焦点，输入框收不到 WM_KILLFOCUS）、输入框被异常销毁、切工具的时序
+/// 错开 —— 这条空图元就留在 shapes 里。它平时什么都不画，可一旦被选中，
+/// selection_box 照样画出虚线框和 8 个手柄，屏幕上看着就是「凭空多出一个
+/// 空文字框」。空文字图元没有任何意义，切工具 / 收工具条时顺手扫掉。
+pub fn drop_empty_text() {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return;
+    }
+    let mut removed = false;
+    {
+        let mut st = unsafe { (*sp).borrow_mut() };
+        let mut i = st.shapes.len();
+        while i > 0 {
+            i -= 1;
+            let empty = match &st.shapes[i] {
+                Shape::Text { text, .. } => text.trim().is_empty(),
+                _ => false,
+            };
+            if empty && remove_shape(&mut *st, i) {
+                removed = true;
+            }
+        }
+    }
+    if removed {
+        repaint_global();
+    }
 }
 
 /// 画布被整体清空 / 撤销时，所有指向 shapes 的下标一次性归零。
@@ -2031,6 +2390,8 @@ pub fn clear_all() {
     }
     reset_shape_indices();
     reset_transient();
+    // 图元全清了，放大镜底片也没用了
+    drop_snapshot();
     repaint_global();
     crate::dbg::log("双击右Ctrl 快速清屏");
 }
@@ -2055,7 +2416,8 @@ pub fn keep_canvas_exit() {
     }
     reset_transient();
     select_none();
-
+    // 「不画了但还要看画面」也要把没写字的空文字图元清掉
+    drop_empty_text();
     // 进入穿透态：空白区域点击直接穿透到下面的程序，
     // 画了内容的像素仍拦截鼠标（可点选/拖动图元）。
     unsafe {
@@ -2097,6 +2459,9 @@ pub fn keep_canvas_exit() {
         }
     }
     repaint_global();
+    // 收进主图标 + 把画面顶回 TOPMOST 之后，画布不会再重绘了：还内存
+    // （必须放在 repaint_global 之后，否则那一次 repaint 又把 20MB 建回来）
+    release_idle_memory();
 }
 
 /// 工具条切到「选择/绘制工具」时调用：退出穿透态，让画布重新接收鼠标。
@@ -2143,7 +2508,10 @@ pub fn exit_markup() {
         unsafe {
             CLICK_THROUGH = true;
         }
+        drop_empty_text();
         repaint_global();
+        // 收纳态退出：画面还留在屏幕上，但画布不会再重绘了，大块内存同样还回去
+        release_idle_memory();
         return;
     }
     if !sp.is_null() {
@@ -2174,7 +2542,16 @@ pub fn exit_markup() {
     // 工具条收缩成主图标（顺便把光标换回箭头）
     crate::cursor::apply(Tool::None);
     crate::toolbar::collapse_to_icon();
+    // 退出标注时把没写字的空文字图元一并清掉（见 drop_empty_text 的说明）
+    drop_empty_text();
     repaint_global();
+    // 画布已经隐藏（整体退出标注），整屏 20MB 的帧缓冲这会儿纯属白占：
+    // 释放掉，下次展开工具条选工具时由 ensure_frame() 重建。
+    release_frame();
+    // 放大镜底片同理：画布都藏起来了，底片也一并放掉（重新显示时会补抓）
+    drop_snapshot();
+    // 页换出，让任务管理器里的数字立刻回落
+    trim_working_set();
 }
 
 /// 清掉「画到一半」的各种临时状态（不动已落定的图元）
@@ -2262,6 +2639,8 @@ pub fn resize_magnifier(up: bool) {
         }
     }
     if changed {
+        // 半径变了 → 取样范围也变了，底片按新范围重抓
+        ensure_magnifier_snapshot(true);
         repaint_global();
     }
 }
@@ -2311,6 +2690,8 @@ pub fn zoom_magnifier(up: bool) {
         }
     }
     if changed {
+        // 倍率变了 → 取样范围跟着变，底片重抓
+        ensure_magnifier_snapshot(true);
         repaint_global();
     }
 }

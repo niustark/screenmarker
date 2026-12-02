@@ -473,13 +473,15 @@ impl Renderer {
                     h: r * 2.0,
                 };
                 // 取景范围 = 圆半径 / 倍率：倍率越大，取样范围越小（看着越"放得大"）
+                // 底片只存圆心附近一块（见 canvas::SnapShot），所以取样坐标要
+                // 换算成「相对底片左上角」的局部坐标。
                 if let Some(snap) = crate::canvas::snapshot() {
-                    let (data, sw, sh) = (snap.0.as_slice(), snap.1, snap.2);
+                    let (data, sw, sh) = (snap.data.as_slice(), snap.w, snap.h);
                     let z = (*zoom).max(1.0);
                     let half = r / z;
                     let src = Rect {
-                        x: center.x - half,
-                        y: center.y - half,
+                        x: center.x - half - snap.ox as f32,
+                        y: center.y - half - snap.oy as f32,
                         w: half * 2.0,
                         h: half * 2.0,
                     };
