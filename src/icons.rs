@@ -395,6 +395,34 @@ pub fn draw_undo(hdc: HDC, r: RECT, color: (u8, u8, u8)) {
     g.fill(&[(2.6, y), (8.7, y - 4.3), (8.7, y + 4.3)], col);
 }
 
+/// 重做：撤销图标的水平镜像（箭头朝右，钩在左侧）
+pub fn draw_redo(hdc: HDC, r: RECT, color: (u8, u8, u8)) {
+    let col = cref(color);
+    let g = G::new(hdc, r);
+
+    let y = 8.0;
+    let cx = 24.0 - 14.2; // 钩的圆心（镜像后的 x）
+    let cy = 13.6;
+    let rad = 5.6;
+
+    // 横杆：从钩的起点一直连到箭头根部
+    g.line((cx, y), (16.0, y), 1.9, col);
+
+    // 钩：镜像后角度取负，从正上方逆时针绕到右下
+    let mut pts = Vec::new();
+    let mut i = 0;
+    while i <= 20 {
+        let deg = 90.0 - (90.0 + 112.0) * (i as f32 / 20.0);
+        let t = deg * std::f32::consts::PI / 180.0;
+        pts.push((cx - rad * t.cos(), cy - rad * t.sin()));
+        i += 1;
+    }
+    g.poly(&pts, 1.9, col);
+
+    // 箭头：实心三角，尖端朝右
+    g.fill(&[(21.4, y), (15.3, y - 4.3), (15.3, y + 4.3)], col);
+}
+
 /// 清空（垃圾桶）
 pub fn draw_clear(hdc: HDC, r: RECT, color: (u8, u8, u8)) {
     let col = cref(color);

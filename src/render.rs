@@ -577,7 +577,7 @@ impl Renderer {
                 pixmap_h,
             } => {
                 if let Some(px) = pixmap {
-                    self.blit(px, *pixmap_w, *pixmap_h, *rect);
+                    self.blit(px.as_slice(), *pixmap_w, *pixmap_h, *rect);
                 }
             }
         }

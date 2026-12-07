@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+use std::rc::Rc;
+
 // ---------- 基础类型 ----------
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -172,7 +174,9 @@ pub enum Shape {
     },
     Mosaic {
         rect: Rect,
-        pixmap: Option<Vec<u8>>,
+        /// 打码后的像素（BGRA，整块矩形）。用 Rc 共享：撤销历史里存的是整份
+        /// 图元列表快照，一块马赛克动辄几百 KB，深拷贝 50 份会直接把内存顶爆。
+        pixmap: Option<Rc<Vec<u8>>>,
         pixmap_w: i32,
         pixmap_h: i32,
     },

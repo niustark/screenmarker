@@ -185,6 +185,7 @@ enum Action {
     /// 竖直分隔线（只用来分组，不响应点击）
     Separator,
     Undo,
+    Redo,
     Clear,
     Select,
 }
@@ -213,7 +214,8 @@ fn tip_for_action(a: Action) -> Option<&'static str> {
         Action::ColorIdx(_) => "颜色｜选画笔、文字、水印的颜色",
         Action::Slider => "线宽 / 字号｜左右拖动调整粗细",
         Action::WidthPreview => "线宽预览｜当前粗细与字号",
-        Action::Undo => "撤销｜删掉最后画的一个图元",
+        Action::Undo => "撤销｜回退上一步（绘制 / 删除 / 移动 / 缩放 / 改色）",
+        Action::Redo => "重做｜把刚撤销的那一步再做回来",
         Action::Clear => "清空｜清掉屏幕上所有图元",
         Action::Select => "选择｜点选图元后可拖动、缩放",
         Action::Separator => return None,
@@ -328,10 +330,10 @@ fn layout(s: f32) -> (i32, i32, Vec<(RECT, Action)>) {
     }
     x += gap * 2;
 
-    // 撤回 / 擦除 / 清空 三个按钮锚定到上排最右侧三个工具按钮（第 11/12/13 个），
+    // 撤回 / 重做 / 擦除 / 清空 四个按钮锚定到上排最右侧四个工具按钮（第 10~13 个），
     // 与上排垂直对齐；分隔线紧贴撤回按钮左侧。这样先算出分隔线的位置，
     // 再反推滑块与线宽预览的宽度，让「调参区」右端正好贴满分隔线左边，不留空白。
-    let undo_x = pad + ((TOOLS.len() - 3) as i32) * (b_w + gap);
+    let undo_x = pad + ((TOOLS.len() - 4) as i32) * (b_w + gap);
     let sep_x = undo_x - gap * 2;
 
     // 竖直分隔线：把「调参区」和「操作按钮」分开
@@ -343,8 +345,10 @@ fn layout(s: f32) -> (i32, i32, Vec<(RECT, Action)>) {
 
     let mut row2_end = x;
 
-    // 滑块：右端贴到分隔线左侧，保持固定宽度
-    let sl_w = (96.0 * s) as i32;
+    // 滑块：右端贴到分隔线左侧，保持固定宽度。
+    // 下排多了「重做」一列，滑块从 96 收到 76，把省下的宽度让给线宽预览，
+    // 免得预览区被挤得太窄。
+    let sl_w = (76.0 * s) as i32;
     let slider_x = sep_x - gap - sl_w;
     items.push((rect(slider_x, sw_y, sl_w, sw), Action::Slider));
 
@@ -353,12 +357,17 @@ fn layout(s: f32) -> (i32, i32, Vec<(RECT, Action)>) {
     let preview_w = (slider_x - gap - x).max(a_w);
     items.push((rect(preview_x, sw_y, preview_w, sw), Action::WidthPreview));
 
-    for (k, act) in [Action::Undo, Action::Tool(Tool::Eraser), Action::Clear]
-        .iter()
-        .enumerate()
+    for (k, act) in [
+        Action::Undo,
+        Action::Redo,
+        Action::Tool(Tool::Eraser),
+        Action::Clear,
+    ]
+    .iter()
+    .enumerate()
     {
-        // 上排第 11、12、13 个按钮的索引是 10、11、12
-        let col = TOOLS.len() - 3 + k;
+        // 上排第 10、11、12、13 个按钮的索引是 9、10、11、12
+        let col = TOOLS.len() - 4 + k;
         let bx = pad + (col as i32) * (b_w + gap);
         items.push((rect(bx, y2, a_w, b_h), *act));
         row2_end = row2_end.max(bx + a_w);
@@ -636,6 +645,8 @@ unsafe fn slider_apply(hwnd: HWND, r: RECT, x: i32, state_ptr: *const RefCell<Ap
     let (x0, x1) = slider_span(r, SCALE);
     let span = (x1 - x0).max(1);
     let t = ((x - x0) as f32 / span as f32).clamp(0.0, 1.0);
+    // 拖动一路滑过去只算一步（700ms 窗口内合并），松手后再拖就是新的一步
+    canvas::mark_style();
     {
         let mut st = (*state_ptr).borrow_mut();
         st.width = (W_MIN + t * (W_MAX - W_MIN)).clamp(W_MIN, W_MAX);
@@ -825,11 +836,26 @@ unsafe fn paint_content(
             }
             Action::Undo => {
                 button_bg(hdc, r, false, hov, s);
-                icons::draw_undo(
-                    hdc,
-                    icon_rect(r, s),
-                    if hov { icons::ACTIVE } else { icons::NORMAL },
-                );
+                // 没有可撤销的步骤时画成浅灰，点一下也不会误以为按钮坏了
+                let ink = if !crate::history::can_undo() {
+                    (0xC4, 0xC9, 0xD0)
+                } else if hov {
+                    icons::ACTIVE
+                } else {
+                    icons::NORMAL
+                };
+                icons::draw_undo(hdc, icon_rect(r, s), ink);
+            }
+            Action::Redo => {
+                button_bg(hdc, r, false, hov, s);
+                let ink = if !crate::history::can_redo() {
+                    (0xC4, 0xC9, 0xD0)
+                } else if hov {
+                    icons::ACTIVE
+                } else {
+                    icons::NORMAL
+                };
+                icons::draw_redo(hdc, icon_rect(r, s), ink);
             }
             Action::Clear => {
                 button_bg(hdc, r, false, hov, s);
@@ -1538,6 +1564,8 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
             toggle_expanded(hwnd);
         }
         Action::ColorIdx(i) => {
+            // 只有真的会改到已画图元（序号 / 水印）时才记一步，单纯换色留到下一笔
+            canvas::mark_style();
             (*state_ptr).borrow_mut().color = PALETTE[i];
             // 水印铺满全屏、序号是「当前样式」：改颜色要立刻作用到它们身上
             canvas::sync_watermark();
@@ -1547,16 +1575,16 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
         Action::Slider => {}       // 拖动逻辑在 WM_LBUTTONDOWN/MOUSEMOVE 里
         Action::Separator => {}    // 分隔线只用来分组
         Action::Undo => {
-            let mut st = (*state_ptr).borrow_mut();
-            let n = st.shapes.len();
-            if n > 0 {
-                canvas::remove_shape(&mut *st, n - 1);
-            }
-            drop(st);
-            canvas::select_none();
+            // 没东西可撤时静默忽略（无历史时按一下不该有任何副作用）
+            canvas::undo_last();
+        }
+        Action::Redo => {
+            canvas::redo_last();
         }
         Action::Clear => {
             let mut st = (*state_ptr).borrow_mut();
+            // 清屏也能撤销回来
+            crate::history::push(&st);
             st.shapes.clear();
             st.number_counter = 0;
             drop(st);
@@ -1796,6 +1824,8 @@ pub fn adjust_width(delta: f32) {
         if state_ptr.is_null() {
             return;
         }
+        // 线宽会带着序号 / 水印的字号一起变，只有它们存在时才算一步可撤销的改动
+        canvas::mark_style();
         {
             let mut st = (*state_ptr).borrow_mut();
             st.width = (st.width + delta).clamp(1.0, 40.0);

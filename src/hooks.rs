@@ -78,6 +78,15 @@ pub const HOOK_WHEEL: usize = 4;
 pub const HOOK_CLEAR: usize = 5;
 /// 展开态单击右侧 Ctrl → 延迟收起（等 360ms 看是不是双击清屏）
 pub const HOOK_COLLAPSE_LATER: usize = 6;
+/// Ctrl+Z → 撤销
+pub const HOOK_UNDO: usize = 7;
+/// Ctrl+Y（或 Ctrl+Shift+Z）→ 重做
+pub const HOOK_REDO: usize = 8;
+
+/// Ctrl+Z / Ctrl+Y 的闩锁：按住不放时系统会连发 KEYDOWN，
+/// 不闩住一次按键会连退好几步。
+static mut UNDO_LATCH: bool = false;
+static mut UNDO_LAST: u32 = 0;
 
 #[inline]
 unsafe fn post_action(hwnd: HWND, action: usize, param: isize) {
@@ -114,6 +123,12 @@ pub fn dispatch(action: usize, param: isize) {
             crate::dbg::logf!("Del 动作 vk={param:#x}");
             crate::canvas::delete_selected();
         }
+        HOOK_UNDO => {
+            crate::canvas::undo_last();
+        }
+        HOOK_REDO => {
+            crate::canvas::redo_last();
+        }
         HOOK_WHEEL => {
             // param bit0 = 向上滚，bit1 = Ctrl 按下
             let up = param & 1 != 0;
@@ -149,6 +164,9 @@ const VK_SPACE: u32 = 0x20;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_DELETE: u32 = 0x2E;
 const VK_BACK: u32 = 0x08;
+// Ctrl+Z 撤销 / Ctrl+Y 重做
+const VK_Z: u32 = 0x5A;
+const VK_Y: u32 = 0x59;
 // 右侧 Ctrl：全局展开/折叠工具条（替代原来的空格）。
 // 注意用 VK_RCONTROL 而非 VK_CONTROL，只认「右侧」那一颗，
 // 左侧 Ctrl 仍留给 Ctrl+C/V 等常规组合键，互不干扰。
@@ -292,6 +310,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 VK_RCTRL => SPACE_LATCH = false,
                 VK_ESCAPE => ESC_LATCH = false,
                 VK_DELETE | VK_BACK => DEL_LATCH = false,
+                VK_Z | VK_Y => UNDO_LATCH = false,
                 _ => {}
             }
         }
@@ -365,6 +384,38 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 // Esc = 整体退出标注（画布收起、工具条收回主图标），图形留着。
                 // 是否让给输入框在窗口过程里判断（要跨进程查询，不能放进钩子）。
                 post_action(canvas_hwnd, HOOK_ESC, 0);
+            }
+        }
+
+        // Ctrl+Z / Ctrl+Y：撤销 / 重做（Ctrl+Shift+Z 也算重做）。
+        //
+        // 只在「工具条展开 + 非穿透 + 没在打字」时接管 —— 其余时刻 Ctrl+Z
+        // 是用户正在用的那个程序自己的撤销，绝不能抢。
+        // 挨顿判定全在钩子里同步做完（都读本进程状态，不跨进程），
+        // 动作（整屏重绘）照例投给画布窗口异步执行。
+        if is_down && (kb.vkCode == VK_Z || kb.vkCode == VK_Y) && !state_ptr.is_null() {
+            let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let no_extra = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) == 0
+                && (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) == 0
+                && (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) == 0;
+            let ours = ctrl
+                && no_extra
+                && crate::toolbar::is_expanded()
+                && !crate::canvas::is_click_through()
+                && !crate::textedit::is_typing();
+            if ours && is_fresh(UNDO_LATCH, UNDO_LAST, kb.time) {
+                UNDO_LAST = kb.time;
+                UNDO_LATCH = true;
+                let redo = kb.vkCode == VK_Y || shift;
+                post_action(
+                    canvas_hwnd,
+                    if redo { HOOK_REDO } else { HOOK_UNDO },
+                    0,
+                );
+                // 吞掉：不让下层程序再跟着撤销一次
+                return LRESULT(1);
             }
         }
 

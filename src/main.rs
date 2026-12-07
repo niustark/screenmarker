@@ -12,6 +12,7 @@
 #![allow(static_mut_refs)]
 
 mod shape;
+mod history;
 mod render;
 mod frame;
 mod dbg;

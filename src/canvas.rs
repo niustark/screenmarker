@@ -124,6 +124,10 @@ static mut EDIT_BB0: Option<Rect> = None;
 /// 按下时图元的一份副本 —— 每次移动都从它重算，
 /// 避免「连续缩放时误差累积」把图形越缩越歪
 static mut EDIT_BASE: Option<Shape> = None;
+/// 本次拖动是否已经补记过一步撤销历史。
+/// 单击选中 / 单击不拖动不该产生历史，所以在 `edit_drag` 第一次真正改了
+/// 几何时才补记（用 EDIT_BASE 还原出「按下之前」的样子）。
+static mut EDIT_HISTORY_DONE: bool = false;
 
 /// 折线橡皮筋：光标位置，用来画「上一个顶点 → 光标」的预览线
 static mut POLY_RUBBER: Option<Point> = None;
@@ -412,6 +416,7 @@ unsafe extern "system" fn canvas_wndproc(
                 Tool::Spotlight => {
                     // 聚光灯全屏只要一个圆：已经有就把它挪到点击处，不再生成第二个。
                     // 按在圆周上则是「拉边改半径」，圆心不动。
+                    mark();
                     let (idx, resize) = {
                         let mut st = (*state_ptr).borrow_mut();
                         let exist = st
@@ -452,6 +457,7 @@ unsafe extern "system" fn canvas_wndproc(
                 }
                 Tool::Magnifier => {
                     // 同理：只保留一个圆，按圆周 = 调半径，按别处 = 挪圆心
+                    mark();
                     let (idx, resize) = {
                         let mut st = (*state_ptr).borrow_mut();
                         let exist = st
@@ -512,6 +518,9 @@ unsafe extern "system" fn canvas_wndproc(
                     } else {
                         // 先释放鼠标捕获，避免随后的抬起把刚弹出的输入框打到失焦
                         ReleaseCapture();
+                        // 新建文字框算一步（输入框里没写字就关掉的话，提交时会
+                        // 把空图元删掉，此时撤销这一下等于没有变化，下文另有处理）
+                        mark();
                         // 注意：这里必须先结束 state 的借用，再打开输入框。
                         // 输入框内部还要 borrow_mut，否则 RefCell 双重借用会直接 panic。
                         let info = {
@@ -531,6 +540,7 @@ unsafe extern "system" fn canvas_wndproc(
                 Tool::Mosaic => {
                     // 已有激活的马赛克：拖边框 = 缩放，拖内部 = 整体移动。
                     // 其它位置单击 = 新建一个 320×90 的框。
+                    mark();
                     let mut mask = 0u8;
                     let mut inside = false;
                     let mut r0 = None;
@@ -918,6 +928,8 @@ unsafe extern "system" fn canvas_wndproc(
                 if let Some((i, rect, text)) = info {
                     ReleaseCapture();
                     SELECTED = Some(i);
+                    // 改文字内容也算一步：撤销能把改之前的内容退回来
+                    mark();
                     open_text_editor(i, rect, &text);
                     repaint(hwnd);
                 }
@@ -977,6 +989,7 @@ unsafe extern "system" fn canvas_wndproc(
                     // EDIT_IDX 以及文字输入框持有的图元下标，不必在这里再补。
                     let (removed, left) = {
                         let mut st = (*state_ptr).borrow_mut();
+                        crate::history::push(&st);
                         let ok = remove_shape(&mut *st, i);
                         (ok, st.shapes.len())
                     };
@@ -1049,6 +1062,9 @@ unsafe extern "system" fn canvas_wndproc(
                             Tool::Spotlight => matches!(s, Shape::Spotlight { .. }),
                             _ => matches!(s, Shape::Magnifier { .. }),
                         });
+                        if idx.is_some() {
+                            crate::history::push(&st);
+                        }
                         let removed = idx.map(|i| remove_shape(&mut *st, i)).unwrap_or(false);
                         crate::dbg::logf!("右键退出{:?} 删除圆={removed}", tool);
                     }
@@ -1468,6 +1484,9 @@ pub fn zoom_spotlight(up: bool) {
     if sp.is_null() {
         return;
     }
+    if !mark_wheel_if(|s| matches!(s, Shape::Spotlight { .. })) {
+        return;
+    }
     let mut changed = false;
     {
         // 借用必须在 repaint 之前结束，否则 repaint 里的 borrow 会撞车
@@ -1688,6 +1707,7 @@ fn begin_draw(st: &mut AppState, p: Point) {
                     .max()
                     .unwrap_or(0)
                     + 1;
+                crate::history::push(st);
                 st.number_counter = num;
                 crate::dbg::logf!("序号生成 num={num} 现存序号数={}", st.shapes.iter().filter(|s| matches!(s, Shape::Number { .. })).count());
                 st.shapes.push(Shape::Number {
@@ -1705,6 +1725,7 @@ fn begin_draw(st: &mut AppState, p: Point) {
                 None
             }
             Tool::Watermark => {
+                crate::history::push(st);
                 st.shapes.push(Shape::Watermark {
                     text: st.watermark_text.clone(),
                     color: st.color,
@@ -1842,7 +1863,7 @@ fn end_draw(st: &mut AppState, p: Point) {
                     let px = pixelate(&data, w, h, block);
                     sh = Shape::Mosaic {
                         rect,
-                        pixmap: Some(px),
+                        pixmap: Some(Rc::new(px)),
                         pixmap_w: w,
                         pixmap_h: h,
                     };
@@ -1870,6 +1891,9 @@ fn end_draw(st: &mut AppState, p: Point) {
                 _ => {}
             }
         }
+        // 太小的误触图形和抓屏失败的马赛克都在上面的分支 return 掉了，
+        // 走到这里就是真的要落一个图元 —— 记一步历史（此刻还没进 shapes）。
+        crate::history::push(st);
         st.shapes.push(sh);
         // 生成即选中：屏幕上当场出现选中框和 8 个手柄，接着就能拖着移动 /
         // 拉手柄缩放，不必先右键退出工具再点一下图形。
@@ -1887,6 +1911,8 @@ fn finalize_poly(st: &mut AppState) {
     unsafe {
         if CURRENT_POLY.len() >= 2 {
             let points = std::mem::take(&mut CURRENT_POLY);
+            // 打上折线标记：之后按撤销会先「只退最后一段」，而不是整条回滚
+            crate::history::push_tagged(st, crate::history::TAG_POLY);
             st.shapes.push(Shape::Polyline {
                 points,
                 color: st.color,
@@ -1995,6 +2021,8 @@ fn begin_edit_drag(st: &mut AppState, idx: usize, mask: u8, p: Point, bb: Rect) 
         EDIT_BB0 = Some(bb);
         EDIT_BASE = Some(st.shapes[idx].clone());
         DRAG_LAST = Some(p);
+        // 这一轮拖动还没改过任何东西，等第一次真的移动了再补记历史
+        EDIT_HISTORY_DONE = false;
     }
 }
 
@@ -2015,6 +2043,8 @@ fn edit_drag(st: &mut AppState, p: Point) -> bool {
     }) else {
         return false;
     };
+    // 留一份原始副本：下面 sh 会被改，补记历史时需要「按下之前」的样子
+    let base_origin = base.clone();
     let mut sh = base;
     if mask == EDIT_MOVE {
         sh.translate(p.x - p0.x, p.y - p0.y);
@@ -2049,6 +2079,19 @@ fn edit_drag(st: &mut AppState, p: Point) -> bool {
         let ax = if mask & 1 != 0 { bb0.right() } else { bb0.x };
         let ay = if mask & 4 != 0 { bb0.bottom() } else { bb0.y };
         sh.scale_about(Point::new(ax, ay), sx, sy);
+    }
+    // 第一次真正改了几何才补记一步历史：用按下时那份副本把被拖的图元换回去，
+    // 还原出「按下之前」的整表。单纯点一下选中不产生历史，撤销不会空按一次。
+    if !unsafe { EDIT_HISTORY_DONE } {
+        let base_shape = base_origin.clone();
+        crate::history::push_patched(st, |shapes| {
+            if idx < shapes.len() {
+                shapes[idx] = base_shape;
+            }
+        });
+        unsafe {
+            EDIT_HISTORY_DONE = true;
+        }
     }
     st.shapes[idx] = sh;
     true
@@ -2352,6 +2395,13 @@ pub fn select_none() {
 
 /// 删除当前选中的图元（Del 键）。返回是否真的删了。
 pub fn delete_selected() -> bool {
+    // 折线画到一半时 Del = 退掉刚点的那个顶点（这时工具条被鼠标捕获着，
+    // 「撤销」按钮点不动，键盘是唯一能就地退点的入口）
+    if unsafe { !CURRENT_POLY.is_empty() } {
+        if undo_polyline_segment() {
+            return true;
+        }
+    }
     let sp = st_ptr();
     if sp.is_null() {
         return false;
@@ -2359,7 +2409,12 @@ pub fn delete_selected() -> bool {
     let removed = {
         let mut st = unsafe { (*sp).borrow_mut() };
         match unsafe { SELECTED } {
-            Some(i) => remove_shape(&mut *st, i),
+            Some(i) => {
+                if i < st.shapes.len() {
+                    crate::history::push(&st);
+                }
+                remove_shape(&mut *st, i)
+            }
             _ => false,
         }
     };
@@ -2384,6 +2439,8 @@ pub fn clear_all() {
     let sp = st_ptr();
     if !sp.is_null() {
         let mut st = unsafe { (*sp).borrow_mut() };
+        // 清屏也算一步可撤销的操作（清完发现删错了能撤回来）
+        crate::history::push(&st);
         st.shapes.clear();
         // 编号由现存序号推导，这里顺手把旧计数器归零，语义保持一致
         st.number_counter = 0;
@@ -2394,6 +2451,176 @@ pub fn clear_all() {
     drop_snapshot();
     repaint_global();
     crate::dbg::log("双击右Ctrl 快速清屏");
+}
+
+// ---------- 撤销 / 重做 ----------
+
+/// 记一步「操作前」快照。放在真正改图元之前调用。
+pub fn mark() {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return;
+    }
+    if let Ok(st) = unsafe { (*sp).try_borrow() } {
+        crate::history::push(&st);
+    }
+}
+
+/// 连续微调合并成一步（滚轮缩放、拖滑块、橡皮擦划过）
+pub fn mark_coalesced(key: u8) {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return;
+    }
+    if let Ok(st) = unsafe { (*sp).try_borrow() } {
+        crate::history::push_coalesced(&st, key);
+    }
+}
+
+/// 改颜色 / 改线宽前调用。只有真的会改到已画图元（序号、水印的字号/颜色
+/// 跟着滑块走）时才记一步 —— 单纯换个颜色本来就只影响「下一笔」，
+/// 记进历史只会让撤销多出一次「按了没反应」的空步。
+pub fn mark_style() {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return;
+    }
+    if let Ok(st) = unsafe { (*sp).try_borrow() } {
+        let affected = st
+            .shapes
+            .iter()
+            .any(|s| matches!(s, Shape::Number { .. } | Shape::Watermark { .. }));
+        if affected {
+            crate::history::push_coalesced(&st, crate::history::K_STYLE);
+        }
+    }
+}
+
+/// 历史恢复后统一收尾：清掉所有指向 shapes 的临时下标、按需重建放大镜底片、重绘。
+fn after_history_jump() {
+    reset_shape_indices();
+    reset_transient();
+    if has_magnifier() {
+        // 底片还在就接着用：为一次撤销重新「藏画布 → 抓屏」会闪一下，
+        // 只有恢复出来的放大镜完全没有底片时才补抓。
+        if unsafe { SNAP.is_null() } {
+            ensure_magnifier_snapshot(true);
+        }
+    } else {
+        drop_snapshot();
+    }
+    repaint_global();
+    crate::toolbar::refresh();
+}
+
+/// 撤销一步。返回是否真的撤了（没历史时什么都不做）。
+pub fn undo_last() -> bool {
+    // 折线优先：撤销 = 退掉最后一个顶点（最后一段），而不是把整条删掉
+    if undo_polyline_segment() {
+        return true;
+    }
+    let sp = st_ptr();
+    if sp.is_null() {
+        return false;
+    }
+    let ok = {
+        let mut st = unsafe { (*sp).borrow_mut() };
+        crate::history::undo(&mut st)
+    };
+    if ok {
+        after_history_jump();
+        crate::dbg::log("撤销 一步");
+    }
+    ok
+}
+
+/// 「只退折线最后一段」。处理两种情况，返回 true 表示这次撤销已经被折线用掉了：
+///
+/// 1. **还在画**（`CURRENT_POLY` 里有顶点、尚未落定）——直接砍掉最后一个顶点，
+///    退到只剩 1 个点时这次折线作废（等于取消绘制）。期间没进过 shapes，
+///    所以不碰历史栈。
+/// 2. **已经落定**——只有「最后一个图元是折线」且「撤销栈顶就是它落定那一步」
+///    时才逐段退：先砍一个顶点，状态原样留着重做栈，撤销栈保持不动，
+///    于是可以连着按、一段一段往回退。
+///    退到只剩一段（2 个顶点）时再撤就是整条删除，此时把栈顶那步也丢掉 ——
+///    屏幕已经等于「画这条折线之前」，那步再留着只会让下一次撤销空按一次。
+fn undo_polyline_segment() -> bool {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return false;
+    }
+    let h = hwnd_of();
+
+    // 1) 画到一半：退一个顶点
+    unsafe {
+        if CURRENT_POLY.len() >= 2 {
+            CURRENT_POLY.pop();
+            POLY_RUBBER = CURRENT_POLY.last().copied();
+            if !h.is_invalid() {
+                request_repaint(h);
+            }
+            crate::dbg::logf!("折线 撤销一段，剩余顶点={}", CURRENT_POLY.len());
+            return true;
+        }
+    }
+    if crate::history::top_tag() != Some(crate::history::TAG_POLY) {
+        return false;
+    }
+
+    // 2) 已经落定
+    let mut st = unsafe { (*sp).borrow_mut() };
+    let n = st.shapes.len();
+    let Some(i) = st.shapes.iter().rposition(|s| matches!(s, Shape::Polyline { .. })) else {
+        return false;
+    };
+    // 只退「最新那一条」：它必须是最后一个图元，否则说明后面已经画了别的东西，
+    // 这步撤销该按正常顺序回退那些东西
+    if i + 1 != n {
+        return false;
+    }
+    let len = match &st.shapes[i] {
+        Shape::Polyline { points, .. } => points.len(),
+        _ => return false,
+    };
+
+    // 改之前先把完整状态存进重做栈，重做能一段一段加回来
+    crate::history::push_redo_state(&st, crate::history::TAG_POLY);
+
+    if len <= 2 {
+        // 只剩一段，再撤就是整条消失
+        remove_shape(&mut st, i);
+        crate::history::pop_undo_top();
+        crate::dbg::log("折线 撤销到底，整条移除");
+    } else if let Some(Shape::Polyline { points, .. }) = st.shapes.get_mut(i) {
+        points.pop();
+        crate::dbg::logf!("折线 撤销一段，剩余顶点={}", points.len());
+    }
+    drop(st);
+
+    reset_shape_indices();
+    reset_transient();
+    if !h.is_invalid() {
+        repaint(h);
+    }
+    crate::toolbar::refresh();
+    true
+}
+
+/// 重做一步。
+pub fn redo_last() -> bool {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return false;
+    }
+    let ok = {
+        let mut st = unsafe { (*sp).borrow_mut() };
+        crate::history::redo(&mut st)
+    };
+    if ok {
+        after_history_jump();
+        crate::dbg::log("重做 一步");
+    }
+    ok
 }
 
 /// 「软退出」：退出当前功能、工具条收进主图标、焦点还给下面窗口，
@@ -2619,6 +2846,9 @@ pub fn resize_magnifier(up: bool) {
     if sp.is_null() {
         return;
     }
+    if !mark_wheel_if(|s| matches!(s, Shape::Magnifier { .. })) {
+        return;
+    }
     let mut changed = false;
     {
         let mut st = unsafe { (*sp).borrow_mut() };
@@ -2670,6 +2900,9 @@ pub fn zoom_magnifier(up: bool) {
     if sp.is_null() {
         return;
     }
+    if !mark_wheel_if(|s| matches!(s, Shape::Magnifier { .. })) {
+        return;
+    }
     let mut changed = false;
     {
         let mut st = unsafe { (*sp).borrow_mut() };
@@ -2703,6 +2936,9 @@ pub fn zoom_magnifier(up: bool) {
 pub fn resize_mosaic(up: bool) -> bool {
     let sp = st_ptr();
     if sp.is_null() {
+        return false;
+    }
+    if !mark_wheel_if(|s| matches!(s, Shape::Mosaic { .. })) {
         return false;
     }
     let idx = {
@@ -2777,6 +3013,23 @@ pub fn selected_kind() -> u8 {
 
 /// 选中的普通图形用滚轮等比缩放（矩形/圆/箭头/折线/波浪/自由手绘/文字）。
 /// 以图形中心为锚点，乘性缩放，改完立即重绘。
+/// 滚轮改图元前的历史记账：先确认车上确实有这类图元再记，
+/// 免得「滚了一格但什么也没改」也占掉一步撤销。
+fn mark_wheel_if<F: Fn(&Shape) -> bool>(pred: F) -> bool {
+    let sp = st_ptr();
+    if sp.is_null() {
+        return false;
+    }
+    let has = match unsafe { (*sp).try_borrow() } {
+        Ok(st) => st.shapes.iter().any(|s| pred(s)),
+        Err(_) => false,
+    };
+    if has {
+        mark_coalesced(crate::history::K_WHEEL);
+    }
+    has
+}
+
 pub fn zoom_selected(up: bool) -> bool {
     let sp = st_ptr();
     if sp.is_null() {
@@ -2785,6 +3038,24 @@ pub fn zoom_selected(up: bool) -> bool {
     let Some(i) = (unsafe { SELECTED }) else {
         return false;
     };
+    // 目标图元存在且不是「有专门滚轮语义的圆形图元」时才算一次缩放
+    let ok = match unsafe { (*sp).try_borrow() } {
+        Ok(st) => match st.shapes.get(i) {
+            Some(s) => !matches!(
+                s,
+                Shape::Spotlight { .. }
+                    | Shape::Magnifier { .. }
+                    | Shape::Number { .. }
+                    | Shape::Mosaic { .. }
+            ),
+            None => false,
+        },
+        Err(_) => false,
+    };
+    if !ok {
+        return false;
+    }
+    mark_coalesced(crate::history::K_WHEEL);
     let mut done = false;
     {
         let mut st = unsafe { (*sp).borrow_mut() };
@@ -3001,6 +3272,9 @@ pub fn resize_number(up: bool) -> bool {
     if sp.is_null() {
         return false;
     }
+    if !mark_wheel_if(|s| matches!(s, Shape::Number { .. })) {
+        return false;
+    }
     let Some(i) = (unsafe { SELECTED }) else {
         return false;
     };
@@ -3034,6 +3308,12 @@ pub fn finalize_pending() {
 
 fn erase_at(st: &mut AppState, p: Point) {
     let r = (st.width * 2.0).max(12.0);
+    // 一次按下 / 一路划过去都只算一步：先看这一下有没有擦到东西，
+    // 擦到了才记历史，空点不产生「按了没反应」的撤销步。
+    if !st.shapes.iter().any(|s| s.erasable() && s.hit(p, r)) {
+        return;
+    }
+    crate::history::push_coalesced(st, crate::history::K_ERASE);
     let mut i = 0;
     while i < st.shapes.len() {
         if st.shapes[i].erasable() && st.shapes[i].hit(p, r) {
@@ -3161,7 +3441,7 @@ fn mosaic_refresh(idx: usize) {
                 ..
             }) = st.shapes.get_mut(idx)
             {
-                *pixmap = Some(px);
+                *pixmap = Some(Rc::new(px));
                 *pixmap_w = cw;
                 *pixmap_h = ch;
             }
