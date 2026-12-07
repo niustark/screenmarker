@@ -26,6 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 pub static mut CANVAS_STATE_PTR: usize = 0;
@@ -1264,6 +1265,146 @@ pub fn has_selection() -> bool {
     }
 }
 
+/// 当前着画的显示器矩形（物理像素，虚拟桌面坐标）。
+/// 画布只覆盖「光标所在的那一块屏」，不拼成整个虚拟桌面：
+///   1. 帧缓冲永远只有一块屏那么大，接几块屏都不会涨内存；
+///   2. 各屏缩放比例不同也不会出现坐标错位（一块屏内只有一种 DPI）。
+pub static mut SCR_X: i32 = 0;
+pub static mut SCR_Y: i32 = 0;
+pub static mut SCR_W: i32 = 0;
+pub static mut SCR_H: i32 = 0;
+
+/// 画布所在的显示器矩形
+pub fn screen_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        if SCR_W <= 0 || SCR_H <= 0 {
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let sh = GetSystemMetrics(SM_CYSCREEN);
+            SCR_X = 0;
+            SCR_Y = 0;
+            SCR_W = sw;
+            SCR_H = sh;
+            return (0, 0, sw, sh);
+        }
+        (SCR_X, SCR_Y, SCR_W, SCR_H)
+    }
+}
+
+/// 客户坐标 → 屏幕坐标的偏移（画布窗口左上角在虚拟桌面里的位置）
+pub fn screen_offset() -> (i32, i32) {
+    let (x, y, _, _) = screen_bounds();
+    (x, y)
+}
+
+/// 抓「客户坐标」里的一块屏幕内容。
+/// render::capture_screen 要的是屏幕坐标，而图元坐标是相对画布窗口的：
+/// 画布窗口不在 (0,0) 时（副屏在主屏左边还会是负数），必须在这里补偏移。
+fn capture_client(x: i32, y: i32, w: i32, h: i32) -> Option<(Vec<u8>, i32, i32)> {
+    let (ox, oy) = screen_offset();
+    capture_screen(x + ox, y + oy, w, h)
+}
+
+unsafe fn monitor_rect_at(pt: POINT) -> RECT {
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !mon.is_invalid() && GetMonitorInfoW(mon, &mut mi).as_bool() {
+        mi.rcMonitor
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+
+/// 光标当前所在显示器的矩形
+pub fn cursor_monitor_rect() -> RECT {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        monitor_rect_at(pt)
+    }
+}
+
+/// 画布所在显示器的 effective DPI（96 = 100%）。工具条、字号、光标都按它缩放。
+pub fn screen_dpi() -> u32 {
+    unsafe {
+        let (x, y, w, h) = screen_bounds();
+        let pt = POINT {
+            x: x + w / 2,
+            y: y + h / 2,
+        };
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        if !mon.is_invalid() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() {
+            dx.max(96)
+        } else {
+            GetDpiForSystem().max(96)
+        }
+    }
+}
+
+/// 把画布搬到「光标当前所在的那块屏」。
+///
+/// 返回 true 表示真的换了屏 —— 调用方（工具条展开）要跟着重算缩放、
+/// 把工具条也挪过去。
+///
+/// 换屏等于换了一张画布：不同屏的坐标系互相独立（客户坐标都以各自
+/// 左上角为原点），旧图元留着只会变成看不见的幽灵，切回来还会错位，
+/// 所以这里连图形和历史一起清掉。
+pub fn sync_screen_to_cursor(hwnd: HWND) -> bool {
+    unsafe {
+        let r = cursor_monitor_rect();
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        // 只比矩形：帧缓冲在收纳后本来就释放了，拿它当判据会把
+        // 「同屏展开」误判成换屏，白清一次图元
+        let same = r.left == SCR_X && r.top == SCR_Y && w == SCR_W && h == SCR_H;
+        if same {
+            return false;
+        }
+        release_frame();
+        drop_snapshot();
+        if let Some(rc) = &STATE_RC {
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                if !st.shapes.is_empty() {
+                    crate::dbg::logf!("换屏清空图元 {} 个", st.shapes.len());
+                }
+                st.shapes.clear();
+            }
+        }
+        crate::history::clear();
+        reset_shape_indices();
+        reset_transient();
+        SCR_X = r.left;
+        SCR_Y = r.top;
+        SCR_W = w;
+        SCR_H = h;
+        if !hwnd.is_invalid() {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        crate::dbg::logf!("画布切到显示器 ({},{}) {}x{}", r.left, r.top, w, h);
+        true
+    }
+}
+
 /// 按需创建整屏帧缓冲。画布隐藏时它会被 release_frame() 释放掉，重新显示时
 /// 由 repaint()/show_canvas() 走到这里重建（几十毫秒，用户感知不到）。
 fn ensure_frame() -> bool {
@@ -1271,8 +1412,7 @@ fn ensure_frame() -> bool {
         if FRAME_PTR != 0 {
             return true;
         }
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let (_, _, sw, sh) = screen_bounds();
         match Frame::new(sw, sh) {
             Some(f) => {
                 FRAME_PTR = Box::into_raw(Box::new(f)) as usize;
@@ -1851,7 +1991,7 @@ fn end_draw(st: &mut AppState, p: Point) {
         match sh {
             Shape::Mosaic { rect, .. } => {
                 hide_canvas(hwnd_of());
-                let cap = capture_screen(
+                let cap = capture_client(
                     rect.x as i32,
                     rect.y as i32,
                     rect.w as i32,
@@ -2190,8 +2330,7 @@ fn capture_snapshot_near(center: Point, need: f32, sample: f32) {
         if h.is_invalid() {
             return;
         }
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let (_, _, sw, sh) = screen_bounds();
         let x0 = ((center.x - need).floor() as i32).clamp(0, (sw - 1).max(0));
         let y0 = ((center.y - need).floor() as i32).clamp(0, (sh - 1).max(0));
         let x1 = ((center.x + need).ceil() as i32).clamp(x0 + 1, sw);
@@ -2216,7 +2355,7 @@ fn capture_snapshot_near(center: Point, need: f32, sample: f32) {
         IN_CAPTURE = true;
         if clean_cover {
             // 不藏画布：省掉「整层闪一下」，拖动补抓也就没有频闪了
-            if let Some((mut data, w, hh)) = capture_screen(x0, y0, x1 - x0, y1 - y0) {
+            if let Some((mut data, w, hh)) = capture_client(x0, y0, x1 - x0, y1 - y0) {
                 patch_with_old(&mut data, w, hh, x0, y0);
                 set_snapshot(SnapShot {
                     data,
@@ -2229,7 +2368,7 @@ fn capture_snapshot_near(center: Point, need: f32, sample: f32) {
             }
         } else {
             hide_canvas(h);
-            let cap = capture_screen(x0, y0, x1 - x0, y1 - y0);
+            let cap = capture_client(x0, y0, x1 - x0, y1 - y0);
             if let Some((data, w, hh)) = cap {
                 set_snapshot(SnapShot {
                     data,
@@ -2962,11 +3101,9 @@ pub fn resize_mosaic(up: bool) -> bool {
     };
 
     let k = if up { 1.12 } else { 1.0 / 1.12 };
-    let (sw, sh) = unsafe {
-        (
-            GetSystemMetrics(SM_CXSCREEN) as f32,
-            GetSystemMetrics(SM_CYSCREEN) as f32,
-        )
+    let (sw, sh) = {
+        let (_, _, w, h) = screen_bounds();
+        (w as f32, h as f32)
     };
     {
         let mut st = unsafe { (*sp).borrow_mut() };
@@ -3335,12 +3472,14 @@ fn hit_shape(shapes: &[Shape], p: Point) -> Option<usize> {
 
 /// 新建文字框（默认宽 = 10 个字），返回 (索引, 位置) 供随后打开输入框
 fn create_text(st: &mut AppState, p: Point) -> Option<(usize, Rect)> {
-    unsafe {
+    {
         let font_size = text_size(st.width);
         let (w, h) = measure_text_box("", font_size as i32, textedit::MIN_CHARS);
-        // 别让框跑出屏幕
-        let sw = GetSystemMetrics(SM_CXSCREEN) as f32;
-        let sh = GetSystemMetrics(SM_CYSCREEN) as f32;
+        // 别让框跑出屏幕（用当前那块屏的宽高，不是主屏）
+        let (sw, sh) = {
+            let (_, _, mw, mh) = screen_bounds();
+            (mw as f32, mh as f32)
+        };
         let x = p.x.min((sw - w).max(0.0)).max(0.0);
         let y = p.y.min((sh - h).max(0.0)).max(0.0);
         let rect = Rect { x, y, w, h };
@@ -3380,8 +3519,10 @@ fn mosaic_handle(r: Rect, p: Point, tol: f32) -> u8 {
 /// 新建马赛克框：点一下就给一个 320×90 的虚线框，并立刻抓取该区域打码
 fn mosaic_create(st: &mut AppState, p: Point) -> usize {
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN) as f32;
-        let sh = GetSystemMetrics(SM_CYSCREEN) as f32;
+        let (sw, sh) = {
+            let (_, _, mw, mh) = screen_bounds();
+            (mw as f32, mh as f32)
+        };
         let w = MZ_DEFAULT.0.min(sw);
         let h = MZ_DEFAULT.1.min(sh);
         let x = p.x.min((sw - w).max(0.0)).max(0.0);
@@ -3427,7 +3568,7 @@ fn mosaic_refresh(idx: usize) {
     }
     let h = hwnd_of();
     hide_canvas(h);
-    let cap = capture_screen(rx, ry, rw, rh);
+    let cap = capture_client(rx, ry, rw, rh);
     // show_canvas 内部会 repaint（会 borrow state），所以必须等上面的借用结束
     show_canvas(h);
     if let Some((data, cw, ch)) = cap {
@@ -3634,8 +3775,14 @@ impl Canvas {
             STATE_RC = Some(state.clone());
             CANVAS_HINSTANCE = hinstance.0 as usize;
 
-            let sw = GetSystemMetrics(SM_CXSCREEN);
-            let sh = GetSystemMetrics(SM_CYSCREEN);
+            // 初始就落在光标所在的那块屏上：多屏用户第一次唤出就能直接用
+            let r = cursor_monitor_rect();
+            let sw = (r.right - r.left).max(1);
+            let sh = (r.bottom - r.top).max(1);
+            SCR_X = r.left;
+            SCR_Y = r.top;
+            SCR_W = sw;
+            SCR_H = sh;
 
             // 整屏一块 32 位 DIB 当帧缓冲，repaint 时靠 UpdateLayeredWindow 贴出去
             let f = match Frame::new(sw, sh) {
@@ -3653,8 +3800,8 @@ impl Canvas {
                 class_name,
                 w!("ScreenMarkerCanvas"),
                 WS_POPUP,
-                0,
-                0,
+                r.left,
+                r.top,
                 sw,
                 sh,
                 None,
@@ -3663,6 +3810,16 @@ impl Canvas {
                 None,
             )?;
             CANVAS_HWND = hwnd.0 as usize;
+
+            crate::dbg::logf!(
+                "画布初始化 ({SCR_X},{SCR_Y}) {SCR_W}x{SCR_H} dpi={}",
+                screen_dpi()
+            );
+            {
+                let mut cp = POINT::default();
+                let _ = GetCursorPos(&mut cp);
+                crate::dbg::logf!("光标位置 ({},{})", cp.x, cp.y);
+            }
 
             // 初始不显示：没选工具时屏幕上只留一条工具条
             Ok(Canvas { hwnd })

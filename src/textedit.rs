@@ -20,7 +20,6 @@ use std::rc::Rc;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR,
 };
@@ -325,13 +324,15 @@ unsafe fn resize_box(hwnd: HWND) {
     }
 
     // 同步编辑器窗口与内嵌 EDIT 的大小
+    // 位置同样要加画布窗口在虚拟桌面里的偏移
+    let (ox, oy) = crate::canvas::screen_offset();
     let iw = (w as i32 - PAD * 2).max(60);
     let ih = (h as i32 - PAD * 2).max(28);
     SetWindowPos(
         hwnd,
         None,
-        x as i32 + PAD,
-        y as i32 + PAD,
+        x as i32 + PAD + ox,
+        y as i32 + PAD + oy,
         iw,
         ih,
         SWP_NOZORDER | SWP_NOACTIVATE,
@@ -600,12 +601,12 @@ pub fn open_watermark(hinstance: HINSTANCE, initial: &str, state: Rc<RefCell<App
         TE_SHAPE_IDX = usize::MAX;
 
         // 跟 DPI 走，否则 200% 缩放下框会小得看不清
-        let dpi = GetDpiForSystem().max(96) as f32;
+        let dpi = crate::canvas::screen_dpi().max(96) as f32;
         let s = dpi / 96.0;
         let cw = (440.0 * s) as i32;
         let ch = (46.0 * s) as i32;
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        // 居中在当前那块屏，而不是永远居主屏
+        let (bx, by, bw, bh) = crate::canvas::screen_bounds();
 
         let class = w!("ScreenMarkerInput");
         let wc = WNDCLASSW {
@@ -628,9 +629,9 @@ pub fn open_watermark(hinstance: HINSTANCE, initial: &str, state: Rc<RefCell<App
         let _ = AdjustWindowRect(&mut rc, style, false);
         let ww = rc.right - rc.left;
         let wh = rc.bottom - rc.top;
-        let x = (sw - ww) / 2;
+        let x = bx + (bw - ww) / 2;
         // 放在屏幕偏上，避开画布上正在标注的内容
-        let y = (sh - wh) / 2 - (180.0 * s) as i32;
+        let y = by + (bh - wh) / 2 - (180.0 * s) as i32;
 
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -749,8 +750,10 @@ pub fn open(
         RegisterClassW(&wc);
 
         // 内嵌 EDIT 往里缩一圈，好让画布上的虚线框露出来
-        let x = rect.x as i32 + PAD;
-        let y = rect.y as i32 + PAD;
+        // rect 是画布客户坐标，多屏下画布窗口不在 (0,0)，加偏移才是屏幕坐标
+        let (ox, oy) = crate::canvas::screen_offset();
+        let x = rect.x as i32 + PAD + ox;
+        let y = rect.y as i32 + PAD + oy;
         let w = (rect.w as i32 - PAD * 2).max(60);
         let h = (rect.h as i32 - PAD * 2).max(28);
 

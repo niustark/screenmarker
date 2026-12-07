@@ -325,7 +325,9 @@ impl Frame {
         unsafe {
             // 提交前把 GDI 的绘制全部落盘到 DIB 内存
             GdiFlush();
-            let dst = POINT { x: 0, y: 0 };
+            // pptDst 传 None（原来是 (0,0)）：画布窗口现在会贴到光标所在那块屏，
+            // 不再是 (0,0)；这里若还硬写 (0,0)，每次重绘都会把窗口拽回主屏左上角。
+            // 位置由 canvas 的 SetWindowPos 负责，这里只更新像素和尺寸。
             let size = SIZE {
                 cx: self.w,
                 cy: self.h,
@@ -340,7 +342,7 @@ impl Frame {
             let _ = UpdateLayeredWindow(
                 hwnd,
                 self.hdc_screen,
-                Some(&dst),
+                None,
                 Some(&size),
                 self.mem_dc,
                 Some(&src),

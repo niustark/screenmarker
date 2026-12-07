@@ -916,11 +916,10 @@ pub fn measure_text_box(text: &str, font_size: i32, min_chars: f32) -> (f32, f32
 
     let min_w = min_chars * fsz as f32 + 16.0;
     // 上限：单行太长会一路长到屏幕外，超过屏幕 80% 就让它自己折行
-    let cap_w = unsafe {
-        let sw = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-            windows::Win32::UI::WindowsAndMessaging::SM_CXSCREEN,
-        ) as f32;
-        (sw * 0.8).max(min_w)
+    let cap_w = {
+        // 上限跟「画布当前所在的那块屏」走，不是永远按主屏算
+        let (_, _, sw, _) = crate::canvas::screen_bounds();
+        (sw as f32 * 0.8).max(min_w)
     };
     let w = (natural_w as f32 + 16.0).max(min_w).min(cap_w);
     // 高度按这个宽度折行后的实际行数算（显式 \n 也算行）

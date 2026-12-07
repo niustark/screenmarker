@@ -342,10 +342,10 @@ pub fn show(hinstance: HINSTANCE) {
         let win_w = frame.right - frame.left;
         let win_h = frame.bottom - frame.top;
 
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let x = (sw - win_w) / 2;
-        let y = (sh - win_h) / 2;
+        // 居中在画布当前所在的那块屏上（多屏下别跑到另一块屏去）
+        let (bx, by, bw, bh) = crate::canvas::screen_bounds();
+        let x = bx + (bw - win_w) / 2;
+        let y = by + (bh - win_h) / 2;
 
         let hwnd = CreateWindowExW(
             exstyle,

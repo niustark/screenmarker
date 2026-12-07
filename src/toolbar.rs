@@ -27,7 +27,6 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
@@ -950,8 +949,10 @@ unsafe fn show_tool_tip(text: &str, cursor: POINT) {
     let two_lines = text_w > 300.0 * SCALE;
     let h = ((if two_lines { 46.0 } else { 30.0 }) * SCALE) as i32;
 
-    let sx = GetSystemMetrics(SM_CXSCREEN);
-    let sy = GetSystemMetrics(SM_CYSCREEN);
+    // 提示气泡只在自己的那块屏内翻边，别跑到副屏去
+    let (mx, my, mw, mh) = crate::canvas::screen_bounds();
+    let sx = mx + mw;
+    let sy = my + mh;
     let mut x = cursor.x + (18.0 * SCALE) as i32;
     let mut y = cursor.y + (22.0 * SCALE) as i32;
     if x + w > sx {
@@ -960,8 +961,8 @@ unsafe fn show_tool_tip(text: &str, cursor: POINT) {
     if y + h > sy {
         y = cursor.y - h - (12.0 * SCALE) as i32;
     }
-    x = x.max(0);
-    y = y.max(0);
+    x = x.max(mx);
+    y = y.max(my);
 
     if TIP_HWND != 0 {
         let hwnd = HWND(TIP_HWND as *mut _);
@@ -1632,6 +1633,13 @@ unsafe fn raise_above_canvas(hwnd: HWND) {
     );
 }
 
+/// 按「画布当前所在显示器」的 DPI 重算界面缩放。
+/// 换屏时调用：4K 125% 和 1080P 100% 的按钮尺寸不一样，跟着屏走才不会一边大一边小。
+unsafe fn refresh_scale() {
+    let dpi = crate::canvas::screen_dpi() as f32;
+    SCALE = (dpi / 96.0).clamp(1.0, 2.5) * UI_TUNE;
+}
+
 unsafe fn toggle_expanded(hwnd: HWND) {
     // 亮相途中被要求切换（按右 Ctrl、点图标、外部唤醒）：
     // 先把亮相收干净 —— 它会把自己算成收纳态缩回去，
@@ -1642,6 +1650,24 @@ unsafe fn toggle_expanded(hwnd: HWND) {
     // 切换状态后鼠标位置的含义全变了，旧的悬停索引和说明都不能带过去
     HOVER_IDX = -1;
     hide_tool_tip(hwnd);
+
+    // 从收纳态展开时，先把画布和工具条一起搬到「光标所在的那块屏」：
+    // 用户在副屏按右 Ctrl，工具条和画布就该出现在副屏，
+    // 而不是留在主屏等他自己找过去。
+    if !EXPANDED {
+        let canvas_hwnd = HWND(TOOLBAR_CANVAS as *mut _);
+        if !canvas_hwnd.is_invalid() && canvas::sync_screen_to_cursor(canvas_hwnd) {
+            // 换屏后 DPI 可能不同（4K 125% + 1080P 100% 这种组合很常见）
+            refresh_scale();
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt);
+            let (mx, my, mw, mh) = canvas::screen_bounds();
+            let s = collapsed_size();
+            let nx = (pt.x - s / 2).clamp(mx, (mx + mw - s).max(mx));
+            let ny = (pt.y - s / 2).clamp(my, (my + mh - s).max(my));
+            SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, s, s, SWP_NOACTIVATE);
+        }
+    }
     let mut wr = RECT::default();
     GetWindowRect(hwnd, &mut wr);
     // 主图标中心（收纳前后保持不动，避免「跳」）
@@ -1868,7 +1894,7 @@ impl Toolbar {
         canvas_hwnd: HWND,
     ) -> Result<Self> {
         unsafe {
-            let dpi = GetDpiForSystem();
+            let dpi = crate::canvas::screen_dpi();
             SCALE = (dpi as f32 / 96.0).clamp(1.0, 2.5) * UI_TUNE;
 
             let class_name = w!("ScreenMarkerToolbar");
@@ -1891,11 +1917,10 @@ impl Toolbar {
             WIN_W = s;
             WIN_H = s;
 
-            // 初始位置：屏幕下方中间（收纳态是个小图标，放底部中间不碍事）
-            let sw = GetSystemMetrics(SM_CXSCREEN);
-            let sh = GetSystemMetrics(SM_CYSCREEN);
-            let x = (sw - s) / 2;
-            let y = sh - s - (60.0 * SCALE) as i32;
+            // 初始位置：画布所在那块屏的下方中间
+            let (bx, by, bw, bh) = crate::canvas::screen_bounds();
+            let x = bx + (bw - s) / 2;
+            let y = by + bh - s - (60.0 * SCALE) as i32;
 
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
