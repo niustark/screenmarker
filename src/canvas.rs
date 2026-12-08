@@ -1555,6 +1555,8 @@ pub fn repaint(hwnd: HWND) {
         // 穿透态：背景像素 alpha 清成 0（真透明），配合 WS_EX_TRANSPARENT 让
         // 空白区域点击穿透；正常绘图态：背景 alpha=1，接住所有鼠标事件。
         let transparent = CLICK_THROUGH || watermark_layer;
+        // 打孔用的背景色：穿透态是 alpha=0 的真透明，正常态是 alpha=1 的可点击背景
+        let bg = if transparent { BG_RGB } else { BG_PIXEL };
 
         // 这一帧是不是「只有浮层在变」：正在画新笔迹 / 拉多边形橡皮筋，
         // 并且没有在拖动已有图元、也没有在擦除（那两种会改底图内容）。
@@ -1578,13 +1580,20 @@ pub fn repaint(hwnd: HWND) {
 
         // 底图能不能直接复用：只有「画新东西」的帧能复用，其余一律重建，
         // 这样图元被移动 / 改色 / 撤销这类改动不会漏到下一帧。
-        let rebuild = !previewing
-            || dragging
-            || erasing_now
+        // 擦除帧是例外：擦除只往底图上打孔，属于「只增不改」，
+        // 可以把新加的几个点直接打进底图，不用整屏重放全部擦除记录。
+        let base_core_ok =
+            BASE_PTR != 0 && BASE_TRANSPARENT == transparent && BASE_SHAPES_LEN == shapes_len;
+        let erase_delta = erasures_len.wrapping_sub(BASE_ERASE_LEN);
+        let erase_incremental = erasing_now
+            && base_core_ok
+            && !previewing
+            && (erase_delta == 0 || erase_delta == 1);
+        let rebuild = dragging
+            || (!previewing && !erase_incremental)
             || BASE_PTR == 0
-            || BASE_TRANSPARENT != transparent
-            || BASE_SHAPES_LEN != shapes_len
-            || BASE_ERASE_LEN != erasures_len;
+            || !base_core_ok
+            || (!erase_incremental && BASE_ERASE_LEN != erasures_len);
 
         let now_reg = if state_ptr.is_null() {
             None
@@ -1596,6 +1605,15 @@ pub fn repaint(hwnd: HWND) {
         };
         // 上一帧浮层留下的像素也得擦掉，所以还原区域是「上一帧 ∪ 这一帧」
         let restore = union_bb(OVERLAY_BB, now_reg);
+
+        // 擦除帧：把这一笔新加的点打进底图，只把那一段的矩形拷回显示帧
+        let mut punched: Option<(i32, i32, i32, i32)> = None;
+        if erase_incremental {
+            let b = &*(BASE_PTR as *const Frame);
+            let (done, bb) = punch_new_erase_points(b, bg);
+            ERASE_PUNCHED = done;
+            punched = bb;
+        }
 
         if rebuild {
             build_base(f, transparent, state_ptr, shapes_len, erasures_len);
@@ -1610,15 +1628,20 @@ pub fn repaint(hwnd: HWND) {
                     f.clear();
                 }
             }
-        } else if let Some((x0, y0, x1, y1)) = restore {
+        } else if BASE_PTR != 0 {
             let b = &*(BASE_PTR as *const Frame);
-            f.copy_region_from(b, x0, y0, x1, y1);
+            if let Some((x0, y0, x1, y1)) = restore {
+                f.copy_region_from(b, x0, y0, x1, y1);
+            }
+            if let Some((x0, y0, x1, y1)) = punched {
+                f.copy_region_from(b, x0, y0, x1, y1);
+            }
         }
 
         draw_overlay(f, state_ptr);
 
-        // 只把浮层那一小块「画过的像素」提成不透明，不再整屏扫
-        if let Some((x0, y0, x1, y1)) = restore {
+        // 只把浮层 / 新孔那一小块「画过的像素」提成不透明，不再整屏扫
+        if let Some((x0, y0, x1, y1)) = union_bb(restore, punched) {
             f.fix_alpha_region(x0, y0, x1, y1);
         }
         OVERLAY_BB = now_reg;
@@ -1699,20 +1722,27 @@ unsafe fn overlay_region(
     }
     // 实时预览：多边形橡皮筋 + 顶点小圆点
     if !CURRENT_POLY.is_empty() {
-        let mut pts = CURRENT_POLY.clone();
-        if let Some(r) = POLY_RUBBER {
-            pts.push(r);
+        let mut bb: Option<Rect> = None;
+        for p in CURRENT_POLY.iter().chain(POLY_RUBBER.iter()) {
+            let r = Rect {
+                x: p.x,
+                y: p.y,
+                w: 0.0,
+                h: 0.0,
+            };
+            bb = Some(match bb {
+                None => r,
+                Some(q) => Rect {
+                    x: q.x.min(r.x),
+                    y: q.y.min(r.y),
+                    w: q.right().max(r.right()) - q.x.min(r.x),
+                    h: q.bottom().max(r.bottom()) - q.y.min(r.y),
+                },
+            });
         }
-        if pts.len() == 1 {
-            pts.push(pts[0]);
+        if let Some(bb) = bb {
+            reg = union_bb(reg, Some(bb_rect(bb, 18.0, cw, ch)));
         }
-        let bb = Shape::Polyline {
-            points: pts,
-            color: Color::rgb(255, 255, 255),
-            width: 4.0,
-        }
-        .bbox();
-        reg = union_bb(reg, Some(bb_rect(bb, 16.0, cw, ch)));
     }
     reg
 }
@@ -1781,6 +1811,12 @@ unsafe fn build_base(
     BASE_TRANSPARENT = transparent;
     BASE_SHAPES_LEN = shapes_len;
     BASE_ERASE_LEN = erasures_len;
+    // 底图刚把所有擦除记录重放完，正在拖的那一笔也就整笔都打进底图了
+    ERASE_PUNCHED = if ERASE_CUR != usize::MAX {
+        ERASURES.last().map(|s| s.pts.len()).unwrap_or(0)
+    } else {
+        0
+    };
 }
 
 /// 浮层：选中框、马赛克抓手、正在画的那一笔预览。
@@ -1824,12 +1860,15 @@ unsafe fn draw_overlay(f: &Frame, state_ptr: *const RefCell<AppState>) {
     }
     if !CURRENT_POLY.is_empty() {
         // 预览把「光标当前位置」也接上去，形成橡皮筋；
-        // 颜色/线宽取当前设置，所见即所得
-        let mut pts = CURRENT_POLY.clone();
+        // 颜色/线宽取当前设置，所见即所得。
+        // 顶点缓冲复用同一块内存（每帧重排一遍），不再 clone 一条新 Vec。
+        let mut buf = std::mem::take(&mut POLY_PREVIEW);
+        buf.clear();
+        buf.extend_from_slice(&CURRENT_POLY);
         if let Some(r) = POLY_RUBBER {
-            pts.push(r);
-        } else if pts.len() == 1 {
-            pts.push(pts[0]);
+            buf.push(r);
+        } else if buf.len() == 1 {
+            buf.push(buf[0]);
         }
         let (c, w) = if state_ptr.is_null() {
             (Color::rgb(255, 77, 79), 4.0)
@@ -1840,11 +1879,15 @@ unsafe fn draw_overlay(f: &Frame, state_ptr: *const RefCell<AppState>) {
             }
         };
         let preview = Shape::Polyline {
-            points: pts,
+            points: buf,
             color: c,
             width: w,
         };
         render_one(f, &preview);
+        // 渲染完把缓冲还回去，下一帧继续用同一块容量
+        if let Shape::Polyline { points, .. } = preview {
+            POLY_PREVIEW = points;
+        }
         // 顶点小标记，方便看"下一点从哪出发"
         if let Some(last) = CURRENT_POLY.last() {
             let b = CreateSolidBrush(COLORREF(
@@ -3729,6 +3772,11 @@ pub struct EraseStroke {
 static mut ERASURES: Vec<EraseStroke> = Vec::new();
 /// 正在拖的这一笔的下标（usize::MAX = 没在擦）
 static mut ERASE_CUR: usize = usize::MAX;
+/// 当前这一笔里「已经打进底图」的点数。擦除是只增不改的操作，
+/// 所以新点可以直接打进底图，不必每帧把所有擦除记录重放一遍。
+static mut ERASE_PUNCHED: usize = 0;
+/// 折线橡皮筋预览用的顶点缓冲：每帧复用同一块内存，不再 clone 一遍
+static mut POLY_PREVIEW: Vec<Point> = Vec::new();
 
 pub fn erase_save() -> Vec<EraseStroke> {
     unsafe { ERASURES.clone() }
@@ -3738,6 +3786,7 @@ pub fn erase_restore(v: Vec<EraseStroke>) {
     unsafe {
         ERASURES = v;
         ERASE_CUR = usize::MAX;
+        ERASE_PUNCHED = 0;
     }
 }
 
@@ -3746,6 +3795,7 @@ pub fn erase_clear() {
     unsafe {
         ERASURES.clear();
         ERASE_CUR = usize::MAX;
+        ERASE_PUNCHED = 0;
     }
 }
 
@@ -3762,6 +3812,8 @@ fn erase_stroke(r: f32, p: Point, after: usize) {
                 after,
             });
             ERASE_CUR = ERASURES.len() - 1;
+            // 新的一笔：底图里还没有它的任何孔
+            ERASE_PUNCHED = 0;
         } else if let Some(s) = ERASURES.last_mut() {
             // 同一个点不重复记，省内存也省重绘
             let dup = s
@@ -3837,24 +3889,97 @@ unsafe fn apply_erase_one(f: &Frame, bg: u32, s: &EraseStroke) {
 }
 
 /// 在 (cx,cy) 画一个半径 r 的圆孔：圆内像素统一写成背景色
+/// 把「当前这一笔擦除」里还没打进底图的点补进底图。
+///
+/// 返回 (这一笔总共已打进的点数, 本次新打孔的矩形)。擦除是「只增不改」的操作：
+/// 孔一旦打上就不会被同一次操作里的后续点位撤销，所以可以增量打进底图，
+/// 不需要像以前那样每帧把所有擦除记录整屏重放一遍。
+unsafe fn punch_new_erase_points(
+    b: &Frame,
+    bg: u32,
+) -> (usize, Option<(i32, i32, i32, i32)>) {
+    if ERASE_CUR == usize::MAX {
+        return (0, None);
+    }
+    let cur = match ERASURES.last() {
+        Some(s) => s,
+        None => return (0, None),
+    };
+    let total = cur.pts.len();
+    let skip = ERASE_PUNCHED.min(total);
+    if skip >= total {
+        return (total, None);
+    }
+    let w = b.w as usize;
+    let h = b.h as usize;
+    let rad = cur.r;
+    let rad2 = rad * rad;
+    let step = (rad * 0.6).max(1.0);
+    b.flush();
+    let px = b.pixels();
+    let mut prev: Option<(f32, f32)> = if skip > 0 {
+        Some(cur.pts[skip - 1])
+    } else {
+        None
+    };
+    let (mut bx0, mut by0, mut bx1, mut by1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in cur.pts[skip..].iter() {
+        if let Some((x0, y0)) = prev {
+            let dx = x - x0;
+            let dy = y - y0;
+            let len = (dx * dx + dy * dy).sqrt();
+            let n = (len / step).ceil() as i32;
+            for i in 0..=n {
+                let t = if n == 0 { 0.0 } else { i as f32 / n as f32 };
+                let (qx, qy) = (x0 + dx * t, y0 + dy * t);
+                punch(px, w, h, qx, qy, rad2, bg);
+                bx0 = bx0.min(qx);
+                by0 = by0.min(qy);
+                bx1 = bx1.max(qx);
+                by1 = by1.max(qy);
+            }
+        } else {
+            punch(px, w, h, x, y, rad2, bg);
+            bx0 = bx0.min(x);
+            by0 = by0.min(y);
+            bx1 = bx1.max(x);
+            by1 = by1.max(y);
+        }
+        prev = Some((x, y));
+    }
+    if bx0 > bx1 {
+        return (total, None);
+    }
+    let pad = rad + 2.0;
+    let x0 = (bx0 - pad).floor().max(0.0) as i32;
+    let y0 = (by0 - pad).floor().max(0.0) as i32;
+    let x1 = (bx1 + pad).ceil().min(b.w as f32) as i32;
+    let y1 = (by1 + pad).ceil().min(b.h as f32) as i32;
+    (total, Some((x0, y0, x1, y1)))
+}
+
+/// 在 (cx,cy) 画一个半径 r 的圆孔：圆内像素统一写成背景色。
+///
+/// 按行算「这一行圆内的 x 区间」后整段填充 —— 之前是逐像素判 `dx*dx+dy2<=r2`，
+/// 一次擦除一笔要判几十万次乘法和比较，现在每行只算一次 sqrt + 一次 `fill`。
 fn punch(px: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, r2: f32, bg: u32) {
-    let x0 = (cx - r2.sqrt()).floor().max(0.0) as usize;
-    let x1 = ((cx + r2.sqrt()).ceil() as i64).clamp(0, w as i64) as usize;
-    let y0 = (cy - r2.sqrt()).floor().max(0.0) as usize;
-    let y1 = ((cy + r2.sqrt()).ceil() as i64).clamp(0, h as i64) as usize;
+    let r = r2.sqrt();
+    let y0 = (cy - r).floor().max(0.0) as usize;
+    let y1 = ((cy + r).ceil() as i64).clamp(0, h as i64) as usize;
     for y in y0..y1 {
         let dy = y as f32 - cy;
         let dy2 = dy * dy;
         if dy2 > r2 {
             continue;
         }
-        let base = y * w;
-        for x in x0..x1 {
-            let dx = x as f32 - cx;
-            if dx * dx + dy2 <= r2 {
-                px[base + x] = bg;
-            }
+        let half = (r2 - dy2).sqrt();
+        let xa = (cx - half).ceil().max(0.0) as usize;
+        let xb = ((cx + half).floor() as i64).clamp(0, w as i64) as usize;
+        if xb <= xa {
+            continue;
         }
+        let base = y * w;
+        px[base + xa..base + xb].fill(bg);
     }
 }
 
