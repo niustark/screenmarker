@@ -29,8 +29,8 @@ pub const WM_APP_UPDATE: u32 = WM_APP + 3;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 默认下载页：远端 json 没给 url 字段时用它（带 pwd 参数，打开即免输提取码）
-const DEFAULT_URL: &str = "https://niu19.lanzoue.com/b00b61w4qh?pwd=9527#9527";
+/// 默认下载页：远端 json 没给 url 字段时用它
+const DEFAULT_URL: &str = "https://niu19.lanzoue.com/b00b61a6ri";
 
 /// 版本清单地址，按顺序试；第一个能解析出 version 的就算命中。
 /// 顺序有讲究：raw / fastly / cdn 三个里 fastly 有长缓存，放后面当兜底。
@@ -206,11 +206,10 @@ unsafe fn http_get(url: &str) -> Option<String> {
     }
 }
 
-/// 清单里给的地址可能被人手误写错 / 是 CDN 缓存的旧值（不带 pwd 的老链接）。
-/// 只认带 pwd= 的蓝奏云链接，其余情况一律用内置的默认下载页，
-/// 保证「点开就是要输密码那个页面」这件事不会因为远端数据出问题而失灵。
+/// 清单里给的地址可能被人手误写错、也可能是 CDN 缓存的旧值。
+/// 只认蓝奏云域名下的链接，其余一律用内置的默认下载页。
 fn pick_url(j: Option<String>) -> String {
-    j.filter(|u| u.contains("pwd="))
+    j.filter(|u| u.starts_with("https://") && u.contains("lanzoue.com"))
         .unwrap_or_else(|| DEFAULT_URL.to_string())
 }
 
