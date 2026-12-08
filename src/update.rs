@@ -33,13 +33,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_URL: &str = "https://niu19.lanzoue.com/b00b61w4qh?pwd=9527#9527";
 
 /// 版本清单地址，按顺序试；第一个能解析出 version 的就算命中。
+/// 顺序有讲究：raw / fastly / cdn 三个里 fastly 有长缓存，放后面当兜底。
 const SOURCES: &[&str] = &[
-    "https://cdn.jsdelivr.net/gh/niustark/screenmarker@main/version.json",
     "https://raw.githubusercontent.com/niustark/screenmarker/main/version.json",
     "https://fastly.jsdelivr.net/gh/niustark/screenmarker@main/version.json",
+    "https://cdn.jsdelivr.net/gh/niustark/screenmarker@main/version.json",
 ];
 
-/// GitHub API 兜底（上面的清单源全挂时才用）
+/// GitHub API：最新 Release 的 tag 名（接口本身不缓存，返回的新版本号最可信）
 const GH_LATEST_API: &str = "https://api.github.com/repos/niustark/screenmarker/releases/latest";
 
 /// 首次检查的延迟：程序刚起来时用户正在按快捷键，别和它抢
@@ -205,10 +206,46 @@ unsafe fn http_get(url: &str) -> Option<String> {
     }
 }
 
+/// 清单里给的地址可能被人手误写错 / 是 CDN 缓存的旧值（不带 pwd 的老链接）。
+/// 只认带 pwd= 的蓝奏云链接，其余情况一律用内置的默认下载页，
+/// 保证「点开就是要输密码那个页面」这件事不会因为远端数据出问题而失灵。
+fn pick_url(j: Option<String>) -> String {
+    j.filter(|u| u.contains("pwd="))
+        .unwrap_or_else(|| DEFAULT_URL.to_string())
+}
+
 /// 真正的检查。返回 Some(Info) = 有新版本。
 fn fetch_latest() -> Option<Info> {
+    // CDN 会缓存清单（jsdelivr / fastly 都是几分钟到几小时），发版后一段时间内
+    // 拿到的可能还是旧内容（版本号和 url 都是旧的）。每次启动带一个一次性参数，
+    // 并且把「不带缓存的 GitHub API」排在最前，尽量避免拿到过期答案。
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // 1) GitHub API：最新 Release 的 tag 就是真正的版本号，接口不缓存
+    if let Some(body) = unsafe { http_get(&format!("{GH_LATEST_API}?t={stamp}")) } {
+        if let Some(tag) = json_str(&body, "tag_name") {
+            let ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
+            if !ver.is_empty() {
+                crate::dbg::logf!("版本检查：API → {ver}（本地 {VERSION}）");
+                if !is_newer(&ver, VERSION) {
+                    return None;
+                }
+                // 下载页固定走内置的带密码链接
+                return Some(Info {
+                    version: ver,
+                    url: DEFAULT_URL.to_string(),
+                });
+            }
+        }
+    }
+
+    // 2) API 不通（限流 / 被墙）时退回清单文件
     for src in SOURCES {
-        let body = match unsafe { http_get(src) } {
+        let url = format!("{src}?t={stamp}");
+        let body = match unsafe { http_get(&url) } {
             Some(b) => b,
             None => {
                 crate::dbg::logf!("版本检查：拉取失败 {src}");
@@ -224,23 +261,12 @@ fn fetch_latest() -> Option<Info> {
             }
         };
         crate::dbg::logf!("版本检查：{src} → {ver}（本地 {VERSION}）");
-        // 清单通了说明这就是权威答案：没有新版就不必再试别的源
+        // 清单通了说明这就是答案：没有新版就不必再试别的源
         if !is_newer(&ver, VERSION) {
             return None;
         }
-        let url = json_str(&body, "url").unwrap_or_default();
-        return Some(Info { version: ver, url });
-    }
-
-    // 清单源全挂：退回 GitHub API（tag_name = "v0.3.0"）
-    if let Some(body) = unsafe { http_get(GH_LATEST_API) } {
-        if let Some(tag) = json_str(&body, "tag_name") {
-            let ver = tag.trim().trim_start_matches(['v', 'V']).to_string();
-            if is_newer(&ver, VERSION) {
-                let url = json_str(&body, "html_url").unwrap_or_default();
-                return Some(Info { version: ver, url });
-            }
-        }
+        let u = pick_url(json_str(&body, "url"));
+        return Some(Info { version: ver, url: u });
     }
     None
 }
