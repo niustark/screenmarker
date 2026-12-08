@@ -69,9 +69,12 @@ static mut SS_OLD: isize = 0;
 static mut SS_W: i32 = 0;
 static mut SS_H: i32 = 0;
 // 渲染内容签名：尺寸或「状态」变化时才会重画 paint_content，否则直接复用
-// 已缓存的 4x 位图（鼠标停留在同一个按钮上时不重复光栅化）。
-// 元组 = (展开?, tool 判别, 颜色, 线宽*100, 逻辑宽, 逻辑高, 悬停项索引)
-static mut TB_SIG: (u8, u8, u32, i32, i32, i32, i32) = (0, 0, 0, 0, 0, 0, -1);
+// 已缓存的 4x 位图。悬停不进签名 —— 换格时只重画受影响的那两格。
+// 元组 = (展开?, tool 判别, 颜色, 线宽*100, 逻辑宽, 逻辑高)
+static mut TB_SIG: (u8, u8, u32, i32, i32, i32) = (0, 0, 0, 0, 0, 0);
+
+/// 缓存位图里当前画着的悬停项（-2 = 未知，需要整块重画对齐）
+static mut TB_HOVER_DRAWN: i32 = -2;
 
 /// 当前鼠标悬停的按钮在 layout() 里的下标（-1 = 没有）。
 /// 官网演示页里悬停会让按钮变红边 + 红图标，这里保持同样的反馈。
@@ -887,9 +890,29 @@ unsafe fn paint_content(
     let color = st.as_ref().map(|x| x.color).unwrap_or(PALETTE[0]);
     let width = st.as_ref().map(|x| x.width).unwrap_or(4.0);
     drop(st);
+    let ctx = PaintCtx { tool, color, width };
 
     for (idx, &(r, act)) in items.iter().enumerate() {
         let hov = HOVER_IDX == idx as i32 && EXPANDED;
+        paint_item(hdc, s, r, act, idx, hov, &ctx);
+    }
+}
+
+/// 画一个按钮 / 色块 / 滑块格。悬停态由调用方给 hov 参数决定，
+/// 这样「鼠标换格」时只需要重画两格，不用整块面板重新光栅化。
+unsafe fn paint_item(
+    hdc: HDC,
+    s: f32,
+    r: RECT,
+    act: Action,
+    idx: usize,
+    hov: bool,
+    ctx: &PaintCtx,
+) {
+    let tool = ctx.tool;
+    let color = ctx.color;
+    let width = ctx.width;
+    {
         match act {
             Action::Tool(t) => {
                 let on = t == tool;
@@ -959,6 +982,60 @@ unsafe fn paint_content(
                 // 按钮已删除，这里不再会有实例（枚举保留以兼容旧状态）
             }
         }
+    }
+    let _ = idx;
+}
+
+/// 画面板内容时那几个「随状态变」的参数
+#[derive(Clone, Copy)]
+struct PaintCtx {
+    tool: Tool,
+    color: Color,
+    width: f32,
+}
+
+/// 只重画光标刚进入 / 刚离开的那几格：把该矩形下的面板底重铺一遍，
+/// 再画按钮本身。这样鼠标在按钮之间移动时不必整块 3x 超采样重光栅化。
+unsafe fn repaint_cells(
+    mdc: HDC,
+    rc: RECT,
+    s: f32,
+    state_ptr: *const RefCell<AppState>,
+    cells: &[i32],
+) {
+    let items = &layout_cached(s).items;
+    let st = if state_ptr.is_null() {
+        None
+    } else {
+        Some((*state_ptr).borrow())
+    };
+    let ctx = PaintCtx {
+        tool: st.as_ref().map(|x| x.tool).unwrap_or(Tool::None),
+        color: st.as_ref().map(|x| x.color).unwrap_or(PALETTE[0]),
+        width: st.as_ref().map(|x| x.width).unwrap_or(4.0),
+    };
+    drop(st);
+    let pad = (3.0 * s) as i32;
+    for &ci in cells {
+        if ci < 0 {
+            continue;
+        }
+        let &(r, act) = match items.get(ci as usize) {
+            Some(x) => x,
+            None => continue,
+        };
+        let save = SaveDC(mdc);
+        let _ = IntersectClipRect(
+            mdc,
+            (r.left - pad).max(rc.left),
+            (r.top - pad).max(rc.top),
+            (r.right + pad).min(rc.right),
+            (r.bottom + pad).min(rc.bottom),
+        );
+        // 先还原这块下面的渐变底（panel_gradient 仍按整块 rc 算色带，只是被裁着画）
+        panel_gradient(mdc, rc, s);
+        paint_item(mdc, s, r, act, ci as usize, HOVER_IDX == ci, &ctx);
+        RestoreDC(mdc, save);
     }
 }
 
@@ -1046,21 +1123,33 @@ unsafe fn layer_surface(w: i32, h: i32) -> HDC {
 ///
 /// 每像素取 4×4 个采样点算覆盖率，圆角边缘就有 17 档 alpha，
 /// 比起 1 位的 Rgn 台阶，肉眼几乎看不出锯齿。
-unsafe fn round_mask(w: i32, h: i32, radius: f32) {
-    if LAYER_BITS.is_null() || w <= 0 || h <= 0 {
+/// 圆角覆盖率表：只跟 (宽, 高, 半径) 有关。
+/// 窗口尺寸没变就一直复用，不用每次 WM_PAINT 都重算一遍采样。
+static mut MASK_W: i32 = 0;
+static mut MASK_H: i32 = 0;
+static mut MASK_R: f32 = -1.0;
+static mut MASK_ALPHA: Vec<u8> = Vec::new();
+
+unsafe fn ensure_mask_table(w: i32, h: i32, radius: f32) {
+    if MASK_W == w
+        && MASK_H == h
+        && (MASK_R - radius).abs() < 0.01
+        && MASK_ALPHA.len() == (w * h) as usize
+    {
         return;
     }
-    let px = std::slice::from_raw_parts_mut(LAYER_BITS, (w * h) as usize);
     let r = radius.max(0.0);
     let fw = w as f32;
     let fh = h as f32;
     const SUB: i32 = 4;
     let units = (SUB * SUB) as u32;
+    let mut table = vec![255u8; (w * h) as usize];
     for y in 0..h {
         for x in 0..w {
-            // 完全落在直边区域内的像素直接给不透明，省掉采样
-            let px0 = if x as f32 >= r && (x as f32) <= fw - 1.0 - r
-                && y as f32 >= r && (y as f32) <= fh - 1.0 - r
+            let px0 = if x as f32 >= r
+                && (x as f32) <= fw - 1.0 - r
+                && y as f32 >= r
+                && (y as f32) <= fh - 1.0 - r
             {
                 255u32
             } else {
@@ -1069,7 +1158,6 @@ unsafe fn round_mask(w: i32, h: i32, radius: f32) {
                     for sx in 0..SUB {
                         let fx = x as f32 + (sx as f32 + 0.5) / SUB as f32;
                         let fy = y as f32 + (sy as f32 + 0.5) / SUB as f32;
-                        // 圆心在「内缩 r 的矩形」上最近的那一点，距离 <= r 算在圆角内
                         let cx = fx.clamp(r, (fw - r).max(r));
                         let cy = fy.clamp(r, (fh - r).max(r));
                         let dx = fx - cx;
@@ -1081,18 +1169,38 @@ unsafe fn round_mask(w: i32, h: i32, radius: f32) {
                 }
                 hit * 255 / units
             };
-            let p = &mut px[(y * w + x) as usize];
-            let v = *p;
-            if px0 >= 255 {
-                *p = 0xFF00_0000 | (v & 0x00FF_FFFF);
-            } else if px0 == 0 {
-                *p = 0;
-            } else {
-                let rr = ((v & 0xFF) * px0 / 255) & 0xFF;
-                let gg = (((v >> 8) & 0xFF) * px0 / 255) & 0xFF;
-                let bb = (((v >> 16) & 0xFF) * px0 / 255) & 0xFF;
-                *p = (px0 << 24) | (bb << 16) | (gg << 8) | rr;
-            }
+            table[(y * w + x) as usize] = px0 as u8;
+        }
+    }
+    MASK_ALPHA = table;
+    MASK_W = w;
+    MASK_H = h;
+    MASK_R = radius;
+}
+
+/// 把整张位图按「圆角矩形」的覆盖率算 alpha，并按 alpha 预乘 RGB。
+///
+/// 每像素取 4×4 个采样点算覆盖率，圆角边缘就有 17 档 alpha，
+/// 比起 1 位的 Rgn 台阶，肉眼几乎看不出锯齿。覆盖率表按尺寸缓存。
+unsafe fn round_mask(w: i32, h: i32, radius: f32) {
+    if LAYER_BITS.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    ensure_mask_table(w, h, radius);
+    let table = &MASK_ALPHA;
+    let px = std::slice::from_raw_parts_mut(LAYER_BITS, (w * h) as usize);
+    for (i, p) in px.iter_mut().enumerate() {
+        let px0 = table.get(i).copied().unwrap_or(255) as u32;
+        let v = *p;
+        if px0 >= 255 {
+            *p = 0xFF00_0000 | (v & 0x00FF_FFFF);
+        } else if px0 == 0 {
+            *p = 0;
+        } else {
+            let rr = ((v & 0xFF) * px0 / 255) & 0xFF;
+            let gg = (((v >> 8) & 0xFF) * px0 / 255) & 0xFF;
+            let bb = (((v >> 16) & 0xFF) * px0 / 255) & 0xFF;
+            *p = (px0 << 24) | (bb << 16) | (gg << 8) | rr;
         }
     }
 }
@@ -1331,7 +1439,6 @@ unsafe fn start_first_run_peek(hwnd: HWND) {
     let y = cy - main_r.top - (main_r.bottom - main_r.top) / 2;
 
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
-    apply_round_region(hwnd, w, h);
     WIN_W = w;
     WIN_H = h;
     InvalidateRect(hwnd, None, true);
@@ -1486,13 +1593,13 @@ unsafe extern "system" fn toolbar_wndproc(
             // GDI 画线画圆都是硬边的。先把整个工具条按 4 倍尺寸画到内存位图，
             // 再用 HALFTONE 平均采样缩回原尺寸 —— 等于手工做了抗锯齿，
             // 图标边缘和小数字都不会再有锯齿。
-            const SS: i32 = 4;
+            const SS: i32 = 3;
             let screen = GetDC(None);
             let mdc = ss_surface(screen, w * SS, h * SS);
             // 状态签名：仅当尺寸或 tool/color/width 变化才重画内容，
             // 否则直接复用已缓存的 4x 位图，避免每次 WM_PAINT 重光栅化所有按钮。
             let sig = if state_ptr.is_null() {
-                (crate::update::has_update() as u8, 0u8, 0u32, 0i32, w, h, HOVER_IDX)
+                (crate::update::has_update() as u8, 0u8, 0u32, 0i32, w, h)
             } else {
                 let st = (*state_ptr).borrow();
                 (
@@ -1504,12 +1611,18 @@ unsafe extern "system" fn toolbar_wndproc(
                     (st.width * 100.0) as i32,
                     w,
                     h,
-                    HOVER_IDX,
                 )
             };
-            if unsafe { TB_SIG } != sig {
+            if unsafe { TB_SIG } != sig || unsafe { TB_HOVER_DRAWN } == -2 {
                 paint_content(mdc, rect(0, 0, w * SS, h * SS), SCALE * SS as f32, state_ptr);
                 TB_SIG = sig;
+                TB_HOVER_DRAWN = HOVER_IDX;
+            } else if unsafe { TB_HOVER_DRAWN } != HOVER_IDX && EXPANDED {
+                // 只有悬停项变了：补画旧格 + 新格，其余像素原样复用
+                let old = unsafe { TB_HOVER_DRAWN };
+                let cells = [old, HOVER_IDX];
+                repaint_cells(mdc, rect(0, 0, w * SS, h * SS), SCALE * SS as f32, state_ptr, &cells);
+                TB_HOVER_DRAWN = HOVER_IDX;
             }
             // 缩到原尺寸后放进带 alpha 的分层位图，圆角按覆盖率算 alpha，
             // 再由 UpdateLayeredWindow 提交（SetWindowRgn 的圆角是硬边的）
@@ -1912,7 +2025,6 @@ unsafe fn shrink_after_update(hwnd: HWND) {
         let old_h = wr.bottom - wr.top;
         let y = wr.top + (old_h - h);
         SetWindowPos(hwnd, HWND_TOPMOST, wr.left, y, w, h, SWP_NOACTIVATE);
-        apply_round_region(hwnd, w, h);
         WIN_W = w;
         WIN_H = h;
     }
