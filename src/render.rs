@@ -310,9 +310,13 @@ impl Renderer {
                 if points.len() < 2 {
                     return None;
                 }
-                if aa_ok && *alpha >= 255 {
+                // 半透明笔（荧光笔）也走抗锯齿：override 成占位色时，笔画
+                // 边缘就是「占位色 → 背景色」的混合，正好能被 convert_magic
+                // 解成覆盖率，得到平滑的半透明边缘；不走的话宽笔画是一圈台阶。
+                let aa_stroke = aa_ok || self.over == Some(crate::frame::MAGIC);
+                if aa_stroke {
                     if let Some(g) = aa::G::new(self.hdc) {
-                        g.stroke(points, *color, *width);
+                        g.stroke(points, self.col(*color), *width);
                         return Some((sh.bbox(), *color));
                     }
                 }
