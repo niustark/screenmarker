@@ -29,6 +29,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
+// ---------- 双层画布：静态底图 + 浮层 ----------
+// 底图 = 背景 + 所有已提交图元 + 擦除孔，只在「图元/擦除/换屏」变化时重建；
+// 浮层 = 选中框、马赛克抓手、正在画的那一笔预览，每帧只重画这一小块。
+static mut BASE_PTR: usize = 0;
+static mut BASE_TRANSPARENT: bool = false;
+static mut BASE_SHAPES_LEN: usize = usize::MAX;
+static mut BASE_ERASE_LEN: usize = usize::MAX;
+static mut OVERLAY_BB: Option<(i32, i32, i32, i32)> = None;
+
 pub static mut CANVAS_STATE_PTR: usize = 0;
 // 工具条句柄：画布显示时必须插到它「下面」，否则全屏画布会盖住工具条，
 /// 导致点了按钮却画在画布上（之前就是这个 bug）
@@ -1447,6 +1456,22 @@ fn ensure_frame() -> bool {
     }
 }
 
+/// 释放静态底图（双层画布的第二块整屏 DIB）。
+/// 它和帧缓冲一样，只在画布可见时需要，隐藏后就是纯占内存。
+fn release_base() {
+    unsafe {
+        if BASE_PTR == 0 {
+            return;
+        }
+        let p = BASE_PTR as *mut Frame;
+        BASE_PTR = 0;
+        BASE_SHAPES_LEN = usize::MAX;
+        BASE_ERASE_LEN = usize::MAX;
+        OVERLAY_BB = None;
+        drop(Box::from_raw(p));
+    }
+}
+
 /// 释放整屏帧缓冲。只在「画布已隐藏、用户退出了标注」时调：
 /// 一块 32 位整屏 DIB 是 宽×高×4（3072×1728 ≈ 20MB），画布不可见时
 /// 它就是纯占内存。Frame 的 Drop 会把 DIB / DC / 屏幕 DC 都还回去。
@@ -1457,6 +1482,7 @@ pub fn release_frame() {
         }
         let p = FRAME_PTR as *mut Frame;
         FRAME_PTR = 0;
+        release_base();
         drop(Box::from_raw(p));
         crate::dbg::log("帧缓冲已释放（画布隐藏）");
     }
@@ -1528,37 +1554,243 @@ pub fn repaint(hwnd: HWND) {
         };
         // 穿透态：背景像素 alpha 清成 0（真透明），配合 WS_EX_TRANSPARENT 让
         // 空白区域点击穿透；正常绘图态：背景 alpha=1，接住所有鼠标事件。
-        if CLICK_THROUGH || watermark_layer {
-            f.clear_transparent();
+        let transparent = CLICK_THROUGH || watermark_layer;
+
+        // 这一帧是不是「只有浮层在变」：正在画新笔迹 / 拉多边形橡皮筋，
+        // 并且没有在拖动已有图元、也没有在擦除（那两种会改底图内容）。
+        let previewing = CURRENT_DRAWING.is_some() || !CURRENT_POLY.is_empty();
+        let dragging = EDIT_IDX != usize::MAX
+            || MZ_IDX != usize::MAX
+            || MAG_DRAG
+            || MAG_RESIZE
+            || SPOT_DRAG
+            || SPOT_RESIZE;
+        let erasing_now = erasing();
+        let (shapes_len, erasures_len) = if state_ptr.is_null() {
+            (0usize, 0usize)
         } else {
-            f.clear();
+            match (*state_ptr).try_borrow() {
+                Ok(st) => (st.shapes.len(), ERASURES.len()),
+                // 借不到（正在被改）：按「必须重建」处理
+                Err(_) => (usize::MAX, usize::MAX),
+            }
+        };
+
+        // 底图能不能直接复用：只有「画新东西」的帧能复用，其余一律重建，
+        // 这样图元被移动 / 改色 / 撤销这类改动不会漏到下一帧。
+        let rebuild = !previewing
+            || dragging
+            || erasing_now
+            || BASE_PTR == 0
+            || BASE_TRANSPARENT != transparent
+            || BASE_SHAPES_LEN != shapes_len
+            || BASE_ERASE_LEN != erasures_len;
+
+        let now_reg = if state_ptr.is_null() {
+            None
+        } else {
+            match (*state_ptr).try_borrow() {
+                Ok(st) => overlay_region(&st, f.w, f.h),
+                Err(_) => None,
+            }
+        };
+        // 上一帧浮层留下的像素也得擦掉，所以还原区域是「上一帧 ∪ 这一帧」
+        let restore = union_bb(OVERLAY_BB, now_reg);
+
+        if rebuild {
+            build_base(f, transparent, state_ptr, shapes_len, erasures_len);
+            if BASE_PTR != 0 {
+                let b = &*(BASE_PTR as *const Frame);
+                f.copy_all_from(b);
+            } else {
+                // 底图没建起来（内存不够）：退化成直接清屏，至少不画错
+                if transparent {
+                    f.clear_transparent();
+                } else {
+                    f.clear();
+                }
+            }
+        } else if let Some((x0, y0, x1, y1)) = restore {
+            let b = &*(BASE_PTR as *const Frame);
+            f.copy_region_from(b, x0, y0, x1, y1);
         }
-        if !state_ptr.is_null() {
-            let st = (*state_ptr).borrow();
+
+        draw_overlay(f, state_ptr);
+
+        // 只把浮层那一小块「画过的像素」提成不透明，不再整屏扫
+        if let Some((x0, y0, x1, y1)) = restore {
+            f.fix_alpha_region(x0, y0, x1, y1);
+        }
+        OVERLAY_BB = now_reg;
+
+        f.present(hwnd);
+    }
+    // 画布和工具条都在 TOPMOST 带里，任何一次重排（比如文字框被销毁）
+    // 都可能把画布顶到工具条上面，导致工具条按钮点不动。
+    // 每次重绘都把工具条提回去：位置尺寸都没变，代价很小。
+    raise_toolbar();
+}
+
+/// 矩形并集（坐标已裁到画布内）
+fn union_bb(
+    a: Option<(i32, i32, i32, i32)>,
+    b: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    match (a, b) {
+        (None, x) => x,
+        (x, None) => x,
+        (Some(p), Some(q)) => Some((
+            p.0.min(q.0),
+            p.1.min(q.1),
+            p.2.max(q.2),
+            p.3.max(q.3),
+        )),
+    }
+}
+
+/// 把图形外接矩形换算成「裁到画布内的整数像素矩形」，四周留 pad
+fn bb_rect(bb: Rect, pad: f32, cw: i32, ch: i32) -> (i32, i32, i32, i32) {
+    let x0 = (bb.x - pad).floor().max(0.0) as i32;
+    let y0 = (bb.y - pad).floor().max(0.0) as i32;
+    let x1 = (bb.right() + pad).ceil().min(cw as f32) as i32;
+    let y1 = (bb.bottom() + pad).ceil().min(ch as f32) as i32;
+    (x0, y0, x1.max(x0), y1.max(y0))
+}
+
+/// 这一帧要画的浮层覆盖了哪块区域（选中框 / 马赛克抓手 / 实时预览）。
+/// 只重画这一块，比整屏重来省一个数量级。
+unsafe fn overlay_region(
+    st: &crate::shape::AppState,
+    cw: i32,
+    ch: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let mut reg: Option<(i32, i32, i32, i32)> = None;
+    if let Some(idx) = SELECTED {
+        if idx < st.shapes.len() {
+            // 马赛克工具下激活框本来就有虚线抓手，不再叠通用选中框
+            let already_dashed = st.tool == Tool::Mosaic && ACTIVE_MOSAIC == idx;
+            if !already_dashed {
+                let bb = match &st.shapes[idx] {
+                    // 圆形图元只画圆周上的 4 个圆点
+                    Shape::Spotlight { center, radius }
+                    | Shape::Magnifier { center, radius, .. } => Rect {
+                        x: center.x - radius,
+                        y: center.y - radius,
+                        w: radius * 2.0,
+                        h: radius * 2.0,
+                    },
+                    other => other.bbox(),
+                };
+                reg = union_bb(reg, Some(bb_rect(bb, 14.0, cw, ch)));
+            }
+        }
+    }
+    if st.tool == Tool::Mosaic
+        && ACTIVE_MOSAIC != usize::MAX
+        && ACTIVE_MOSAIC < st.shapes.len()
+    {
+        if let Shape::Mosaic { rect, .. } = &st.shapes[ACTIVE_MOSAIC] {
+            reg = union_bb(reg, Some(bb_rect(*rect, 14.0, cw, ch)));
+        }
+    }
+    // 实时预览：正在画的那一笔
+    if let Some(sh) = &CURRENT_DRAWING {
+        reg = union_bb(reg, Some(bb_rect(sh.bbox(), 24.0, cw, ch)));
+    }
+    // 实时预览：多边形橡皮筋 + 顶点小圆点
+    if !CURRENT_POLY.is_empty() {
+        let mut pts = CURRENT_POLY.clone();
+        if let Some(r) = POLY_RUBBER {
+            pts.push(r);
+        }
+        if pts.len() == 1 {
+            pts.push(pts[0]);
+        }
+        let bb = Shape::Polyline {
+            points: pts,
+            color: Color::rgb(255, 255, 255),
+            width: 4.0,
+        }
+        .bbox();
+        reg = union_bb(reg, Some(bb_rect(bb, 16.0, cw, ch)));
+    }
+    reg
+}
+
+/// 重建静态底图：背景 + 全部已提交图元 + 按时间顺序打的擦除孔。
+unsafe fn build_base(
+    f: &Frame,
+    transparent: bool,
+    state_ptr: *const RefCell<AppState>,
+    shapes_len: usize,
+    erasures_len: usize,
+) {
+    if BASE_PTR == 0 {
+        match Frame::new(f.w, f.h) {
+            Some(b) => BASE_PTR = Box::into_raw(Box::new(b)) as usize,
+            None => {
+                crate::dbg::log("底图分配失败，本帧退化为直接清屏");
+                return;
+            }
+        }
+    }
+    // 换屏后尺寸变了：旧底图作废，重建一块
+    {
+        let old = &*(BASE_PTR as *const Frame);
+        if old.w != f.w || old.h != f.h {
+            drop(Box::from_raw(BASE_PTR as *mut Frame));
+            BASE_PTR = 0;
+            return build_base(f, transparent, state_ptr, shapes_len, erasures_len);
+        }
+    }
+    let b = &*(BASE_PTR as *const Frame);
+    let bg_now = if transparent { BG_RGB } else { BG_PIXEL };
+    if transparent {
+        b.clear_transparent();
+    } else {
+        b.clear();
+    }
+    if !state_ptr.is_null() {
+        if let Ok(st) = (*state_ptr).try_borrow() {
             // 擦除重放要「按时间顺序」夹在图元之间：某一笔画完之后才擦的孔，
             // 只能作用在它之前就存在的图元上，之后新画的图形要能盖在上面。
             // 不然擦过的位置会变成永久透明，后画的线在那里直接消失。
-            let bg_now = if CLICK_THROUGH || watermark_layer {
-                BG_RGB
-            } else {
-                BG_PIXEL
-            };
-            let mut ei = 0usize;
-            // 空画布上就擦过的记录（after = 0）先打掉，它们作用不到任何图元
-            ei = punch_due_erasures(f, bg_now, ei, 0);
+            let mut ei = punch_due_erasures(b, bg_now, 0, 0);
             for (i, sh) in st.shapes.iter().enumerate() {
-                render_one(f, sh);
-                ei = punch_due_erasures(f, bg_now, ei, i + 1);
+                render_one(b, sh);
+                ei = punch_due_erasures(b, bg_now, ei, i + 1);
             }
             // 图元被删掉 / 撤销变少时，`after` 已经超过总数的记录没有作用对象了，
             // 保持不打孔——否则会变成满屏透明洞。
             let _ = ei;
+            // 穿透态：per-pixel 分层窗口在 alpha=0 的像素上会让鼠标直接穿透，
+            // WM_NCHITTEST 连调用都不会有。空心图形（矩形 / 椭圆）内部就是 alpha=0，
+            // 点在内部右键 / 点选全都失效（用户反馈的「右键不能关闭图元」）。
+            // 把可选图元的外接矩形抬到 alpha=1（肉眼不可见），鼠标才会落回画布。
+            if CLICK_THROUGH {
+                for sh in &st.shapes {
+                    if sh.selectable() {
+                        let bb = sh.bbox();
+                        b.lift_alpha((bb.x, bb.y, bb.w, bb.h), 1);
+                    }
+                }
+            }
+        }
+    }
+    b.fix_alpha();
+    BASE_TRANSPARENT = transparent;
+    BASE_SHAPES_LEN = shapes_len;
+    BASE_ERASE_LEN = erasures_len;
+}
+
+/// 浮层：选中框、马赛克抓手、正在画的那一笔预览。
+/// 全部画在「显示帧」上（底图已经拷进来了），因此每帧可以整块丢。
+unsafe fn draw_overlay(f: &Frame, state_ptr: *const RefCell<AppState>) {
+    if !state_ptr.is_null() {
+        if let Ok(st) = (*state_ptr).try_borrow() {
             // 选中框
             if let Some(idx) = SELECTED {
                 if idx < st.shapes.len() {
-                    // 马赛克工具下激活框本来就有一圈虚线抓手，别再叠一个同样的
-                    // 通用选中框（同一圈线描两遍会明显变粗）；切到别的工具后
-                    // 马赛克虚线框不画，由下面的通用选中框接管。
                     let already_dashed = st.tool == Tool::Mosaic && ACTIVE_MOSAIC == idx;
                     if !already_dashed {
                         match &st.shapes[idx] {
@@ -1583,75 +1815,56 @@ pub fn repaint(hwnd: HWND) {
                     Renderer::new(f.dc()).selection_box(*rect);
                 }
             }
-            // 穿透态：per-pixel 分层窗口在 alpha=0 的像素上会让鼠标直接穿透，
-            // WM_NCHITTEST 连调用都不会有。空心图形（矩形 / 椭圆）内部就是 alpha=0，
-            // 点在内部右键 / 点选全都失效（用户反馈的「右键不能关闭图元」）。
-            // 把可选图元的外接矩形抬到 alpha=1（肉眼不可见），鼠标才会落回画布。
-            if CLICK_THROUGH {
-                for sh in &st.shapes {
-                    if sh.selectable() {
-                        let bb = sh.bbox();
-                        f.lift_alpha((bb.x, bb.y, bb.w, bb.h), 1);
-                    }
-                }
-            }
         }
-
-        // 正在绘制的图形（实时预览）
-        if let Some(sh) = &CURRENT_DRAWING {
-            render_one(f, sh);
-        }
-        if CURRENT_POLY.len() >= 1 {
-            // 预览把「光标当前位置」也接上去，形成橡皮筋；
-            // 颜色/线宽取当前设置，所见即所得
-            let mut pts = CURRENT_POLY.clone();
-            if let Some(r) = POLY_RUBBER {
-                pts.push(r);
-            } else if pts.len() == 1 {
-                pts.push(pts[0]);
-            }
-            let (c, w) = if state_ptr.is_null() {
-                (Color::rgb(255, 77, 79), 4.0)
-            } else {
-                let st = (*state_ptr).borrow();
-                (st.color, st.width)
-            };
-            let preview = Shape::Polyline {
-                points: pts,
-                color: c,
-                width: w,
-            };
-            render_one(f, &preview);
-            // 顶点小标记，方便看"下一点从哪出发"
-            if let Some(last) = CURRENT_POLY.last() {
-                let b = CreateSolidBrush(COLORREF(
-                    ((c.blue() as u32) << 16) | ((c.green() as u32) << 8) | c.red() as u32,
-                ));
-                let d = 8.0;
-                let old = SelectObject(f.dc(), HGDIOBJ(b.0));
-                let op = SelectObject(f.dc(), GetStockObject(NULL_PEN));
-                Ellipse(
-                    f.dc(),
-                    (last.x - d / 2.0) as i32,
-                    (last.y - d / 2.0) as i32,
-                    (last.x + d / 2.0) as i32,
-                    (last.y + d / 2.0) as i32,
-                );
-                SelectObject(f.dc(), op);
-                SelectObject(f.dc(), old);
-                let _ = DeleteObject(HGDIOBJ(b.0));
-            }
-        }
-
-        f.fix_alpha();
-        // 擦除孔已经在上面的图元循环里按时间顺序打好了（见 punch_due_erasures），
-        // 这里不再整屏重放，免得把后画的图形也一起抹掉。
-        f.present(hwnd);
     }
-    // 画布和工具条都在 TOPMOST 带里，任何一次重排（比如文字框被销毁）
-    // 都可能把画布顶到工具条上面，导致工具条按钮点不动。
-    // 每次重绘都把工具条提回去：位置尺寸都没变，代价很小。
-    raise_toolbar();
+
+    // 正在绘制的图形（实时预览）
+    if let Some(sh) = &CURRENT_DRAWING {
+        render_one(f, sh);
+    }
+    if !CURRENT_POLY.is_empty() {
+        // 预览把「光标当前位置」也接上去，形成橡皮筋；
+        // 颜色/线宽取当前设置，所见即所得
+        let mut pts = CURRENT_POLY.clone();
+        if let Some(r) = POLY_RUBBER {
+            pts.push(r);
+        } else if pts.len() == 1 {
+            pts.push(pts[0]);
+        }
+        let (c, w) = if state_ptr.is_null() {
+            (Color::rgb(255, 77, 79), 4.0)
+        } else {
+            match (*state_ptr).try_borrow() {
+                Ok(st) => (st.color, st.width),
+                Err(_) => (Color::rgb(255, 77, 79), 4.0),
+            }
+        };
+        let preview = Shape::Polyline {
+            points: pts,
+            color: c,
+            width: w,
+        };
+        render_one(f, &preview);
+        // 顶点小标记，方便看"下一点从哪出发"
+        if let Some(last) = CURRENT_POLY.last() {
+            let b = CreateSolidBrush(COLORREF(
+                ((c.blue() as u32) << 16) | ((c.green() as u32) << 8) | c.red() as u32,
+            ));
+            let d = 8.0;
+            let old = SelectObject(f.dc(), HGDIOBJ(b.0));
+            let op = SelectObject(f.dc(), GetStockObject(NULL_PEN));
+            Ellipse(
+                f.dc(),
+                (last.x - d / 2.0) as i32,
+                (last.y - d / 2.0) as i32,
+                (last.x + d / 2.0) as i32,
+                (last.y + d / 2.0) as i32,
+            );
+            SelectObject(f.dc(), op);
+            SelectObject(f.dc(), old);
+            let _ = DeleteObject(HGDIOBJ(b.0));
+        }
+    }
 }
 
 /// 滚轮缩放聚光灯半径（由全局滚轮钩子在 Spotlight 工具下调用）。

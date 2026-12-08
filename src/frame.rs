@@ -149,11 +149,70 @@ impl Frame {
     /// 把「画过的像素」（RGB 不是背景色、且 alpha 还停留在 0/1）提升为完全不透明。
     /// 已经带 alpha 的半透明像素（>1）保持不变。
     pub fn fix_alpha(&self) {
+        self.fix_alpha_region(0, 0, self.w, self.h);
+    }
+
+    /// 同上，但只处理一块矩形。
+    ///
+    /// 双层画布下每帧只有「浮层」那几条像素是新画的，可以只扫这一小块，
+    /// 不用整屏扫（4K 下一整屏是 3300 万像素的读改写）。
+    pub fn fix_alpha_region(&self, x0: i32, y0: i32, x1: i32, y1: i32) {
         self.flush();
-        for px in self.pixels().iter_mut() {
-            if (*px >> 24) <= 1 && (*px & 0x00FF_FFFF) != BG_RGB {
-                *px |= 0xFF00_0000;
+        let x0 = x0.max(0);
+        let y0 = y0.max(0);
+        let x1 = x1.min(self.w);
+        let y1 = y1.min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let w = self.w as usize;
+        let px = self.pixels();
+        for y in y0..y1 {
+            let base = y as usize * w;
+            for x in x0..x1 {
+                let p = &mut px[base + x as usize];
+                if (*p >> 24) <= 1 && (*p & 0x00FF_FFFF) != BG_RGB {
+                    *p |= 0xFF00_0000;
+                }
             }
+        }
+    }
+
+    /// 整帧像素拷贝（双层画布：底图 → 显示帧）。
+    /// 调用前 src 必须已经 flush（内部会自己调）。
+    pub fn copy_all_from(&self, src: &Frame) {
+        if src.w != self.w || src.h != self.h {
+            return;
+        }
+        src.flush();
+        let n = (self.w * self.h) as usize;
+        let s = unsafe { std::slice::from_raw_parts(src.bits, n) };
+        let d = unsafe { std::slice::from_raw_parts_mut(self.bits, n) };
+        d.copy_from_slice(s);
+    }
+
+    /// 只把某块矩形从 src 拷回本帧（按行 memcpy）。
+    /// 用于「上一帧浮层擦掉、只还原这一小块」而不是整屏重来。
+    pub fn copy_region_from(&self, src: &Frame, x0: i32, y0: i32, x1: i32, y1: i32) {
+        if src.w != self.w || src.h != self.h {
+            return;
+        }
+        let x0 = x0.max(0);
+        let y0 = y0.max(0);
+        let x1 = x1.min(self.w);
+        let y1 = y1.min(self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        src.flush();
+        let w = self.w as usize;
+        let n = (self.w * self.h) as usize;
+        let s = unsafe { std::slice::from_raw_parts(src.bits, n) };
+        let d = unsafe { std::slice::from_raw_parts_mut(self.bits, n) };
+        for y in y0..y1 {
+            let b = y as usize * w;
+            d[b + x0 as usize..b + x1 as usize]
+                .copy_from_slice(&s[b + x0 as usize..b + x1 as usize]);
         }
     }
 
