@@ -1290,11 +1290,14 @@ pub fn sync_screen_to_cursor(hwnd: HWND) -> bool {
         release_frame();
         drop_snapshot();
         if let Some(rc) = &STATE_RC {
-            if let Ok(mut st) = rc.try_borrow_mut() {
-                if !st.shapes.is_empty() {
-                    crate::dbg::logf!("换屏清空图元 {} 个", st.shapes.len());
+            match rc.try_borrow_mut() {
+                Ok(mut st) => {
+                    if !st.shapes.is_empty() {
+                        crate::dbg::logf!("换屏清空图元 {} 个", st.shapes.len());
+                    }
+                    st.shapes.clear();
                 }
-                st.shapes.clear();
+                Err(_) => crate::dbg::log("换屏清图元被跳过：state 正被借用（旧图元会带到新屏）"),
             }
         }
         crate::history::clear();
@@ -1349,6 +1352,10 @@ fn ensure_frame() -> bool {
 fn release_base() {
     unsafe {
         if BASE_PTR == 0 {
+            // 底图已释放却还留着「画了多少图元 / 浮层脏区」的记号 = 状态没对齐
+            if BASE_SHAPES_LEN != usize::MAX || OVERLAY_BB.is_some() {
+                crate::dbg::log("release_base：底图已空但脏区标记未清（可疑）");
+            }
             return;
         }
         let p = BASE_PTR as *mut Frame;
@@ -1366,6 +1373,10 @@ fn release_base() {
 pub fn release_frame() {
     unsafe {
         if FRAME_PTR == 0 {
+            // 显示帧没了却还留着底图 = 释放顺序错了（应先 base 后 frame，或根本没释放 base）
+            if BASE_PTR != 0 {
+                crate::dbg::log("release_frame：帧缓冲已空但底图仍在（可疑）");
+            }
             return;
         }
         let p = FRAME_PTR as *mut Frame;

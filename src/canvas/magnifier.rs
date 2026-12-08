@@ -22,19 +22,22 @@ pub(crate) static mut SNAP_AT: Option<Instant> = None;
 /// 防止 capture 内部的 hide/show 递归回到 show_canvas → capture
 pub(crate) static mut IN_CAPTURE: bool = false;
 
-/// 供 render.rs 取样
-pub fn snapshot() -> Option<&'static SnapShot> {
-    unsafe {
-        if SNAP.is_null() {
-            None
-        } else {
-            Some(&*SNAP)
-        }
-    }
+/// 供 render.rs 取样。
+///
+/// 安全契约：返回值只在下一次 `set_snapshot` / `drop_snapshot` 之前有效，
+/// 调用方必须在同一帧绘制内用完（解引用前先判空），不得跨帧保存。
+/// 之所以给裸指针而不是 `&'static SnapShot`，是为了不在类型层面
+/// 假装这张图是永久有效的——底片随时会在换屏、退出标注时被释放。
+pub fn snapshot() -> *const SnapShot {
+    unsafe { SNAP }
 }
 
 pub(crate) fn set_snapshot(v: SnapShot) {
     unsafe {
+        // 底片只该由截图流程产出；别处替换说明有并发/重入路径
+        if !IN_CAPTURE {
+            crate::dbg::log("底片在截图流程之外被替换（可疑）");
+        }
         if !SNAP.is_null() {
             drop(Box::from_raw(SNAP as *mut SnapShot));
         }
@@ -46,6 +49,10 @@ pub(crate) fn set_snapshot(v: SnapShot) {
 /// 放掉底片。只在「画布已经隐藏 / 图上已经没有放大镜」时调。
 pub fn drop_snapshot() {
     unsafe {
+        // 截图流程内部丢底片 = 抓完自己又扔掉，画面会空
+        if IN_CAPTURE {
+            crate::dbg::log("截图过程中丢弃底片（可疑）");
+        }
         if !SNAP.is_null() {
             drop(Box::from_raw(SNAP as *mut SnapShot));
             SNAP = ptr::null();
