@@ -35,6 +35,9 @@ struct Snap {
     /// 这一步是哪类操作留下的（见 TAG_*）。撤销时靠它判断
     /// 「能不能只退最后一个折线段」而不是整条回退。
     tag: u8,
+    /// 橡皮擦的擦除记录。图元不会被删掉，撤销「擦除」全靠它回退，
+    /// 所以它必须跟 shapes 一起进快照。
+    erasures: Vec<crate::canvas::EraseStroke>,
 }
 
 /// 折线落定那一步。带着这个标记，撤销才会先尝试「只退最后一段」。
@@ -85,12 +88,22 @@ fn points_of(shapes: &[Shape]) -> usize {
 }
 
 fn snap_of(shapes: Vec<Shape>, number_counter: i32, tag: u8) -> Snap {
+    snap_of_with(shapes, number_counter, tag, crate::canvas::erase_save())
+}
+
+fn snap_of_with(
+    shapes: Vec<Shape>,
+    number_counter: i32,
+    tag: u8,
+    erasures: Vec<crate::canvas::EraseStroke>,
+) -> Snap {
     let points = points_of(&shapes);
     Snap {
         shapes,
         number_counter,
         points,
         tag,
+        erasures,
     }
 }
 
@@ -173,8 +186,10 @@ pub fn undo(st: &mut AppState) -> bool {
     };
     let old_shapes = std::mem::replace(&mut st.shapes, sn.shapes);
     let old_counter = std::mem::replace(&mut st.number_counter, sn.number_counter);
+    let old_er = crate::canvas::erase_save();
+    crate::canvas::erase_restore(sn.erasures);
     let r = redo_stack();
-    r.push(snap_of(old_shapes, old_counter, sn.tag));
+    r.push(snap_of_with(old_shapes, old_counter, sn.tag, old_er));
     trim(r);
     unsafe {
         COALESCE_KEY = 0;
@@ -190,8 +205,10 @@ pub fn redo(st: &mut AppState) -> bool {
     };
     let old_shapes = std::mem::replace(&mut st.shapes, sn.shapes);
     let old_counter = std::mem::replace(&mut st.number_counter, sn.number_counter);
+    let old_er = crate::canvas::erase_save();
+    crate::canvas::erase_restore(sn.erasures);
     let u = undo_stack();
-    u.push(snap_of(old_shapes, old_counter, sn.tag));
+    u.push(snap_of_with(old_shapes, old_counter, sn.tag, old_er));
     trim(u);
     unsafe {
         COALESCE_KEY = 0;
@@ -210,8 +227,7 @@ pub fn top_tag() -> Option<u8> {
 /// 但要保证能重做回来，于是先把改动前的完整状态存进重做栈。
 pub fn push_redo_state(st: &AppState, tag: u8) {
     let r = redo_stack();
-    r.push(snap_of(st.shapes.clone(), st.number_counter, tag));
-    trim(r);
+    r.push(snap_of(st.shapes.clone(), st.number_counter, tag));    trim(r);
     unsafe {
         COALESCE_KEY = 0;
     }

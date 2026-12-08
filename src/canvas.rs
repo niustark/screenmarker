@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use crate::frame::{Frame, MAGIC};
+use crate::frame::{Frame, BG_PIXEL, BG_RGB, MAGIC};
 use crate::render::*;
 use crate::shape::*;
 use crate::textedit;
@@ -389,8 +389,19 @@ unsafe extern "system" fn canvas_wndproc(
             let tool = (*state_ptr).borrow().tool;
             match tool {
                 Tool::Eraser => {
-                    let mut st = (*state_ptr).borrow_mut();
-                    erase_at(&mut st, p);
+                    // 只擦像素，不删图元：记一笔擦除路径，重绘时按它把像素抹成透明
+                    let r = {
+                        let st = (*state_ptr).borrow();
+                        (st.width * 2.0).max(12.0)
+                    };
+                    {
+                        let st = (*state_ptr).borrow();
+                        // 这一笔只算一步历史（连续划动合并）；快照里带着擦除记录，
+                        // 撤销时整笔擦除会一起回退，图元重新显形。
+                        crate::history::push_coalesced(&st, crate::history::K_ERASE);
+                    }
+                    erase_stroke(r, p);
+                    request_repaint(hwnd);
                 }
                 // 收纳态的 tool 是 None（不是 Select），两者都按「选择 / 编辑」处理，
                 // 这样收起工具条后仍可点选、拖动已画好的图元。
@@ -643,9 +654,11 @@ unsafe extern "system" fn canvas_wndproc(
             }
             match tool {
                 Tool::Eraser => {
-                    let mut st = (*state_ptr).borrow_mut();
-                    erase_at(&mut st, p);
-                    drop(st);
+                    let r = {
+                        let st = (*state_ptr).borrow();
+                        (st.width * 2.0).max(12.0)
+                    };
+                    erase_stroke(r, p);
                     request_repaint(hwnd);
                 }
                 Tool::None | Tool::Select => {
@@ -785,6 +798,10 @@ unsafe extern "system" fn canvas_wndproc(
             cancel_pending_repaint(hwnd);
             let p = point_of(lparam);
             let tool = (*state_ptr).borrow().tool;
+            // 一笔擦完：不结束的话下一次按下会接着往这条老路径上续
+            if tool == Tool::Eraser {
+                erase_stroke_end();
+            }
             // 折线绘制中（CURRENT_POLY 非空）暂不释放捕获：否则双击的第二拍
             // （UP1 已释放捕获）会落在画布透明像素上，WM_NCHITTEST=HTTRANSPARENT
             // 把 WM_LBUTTONDBLCLK 穿透到下层窗口，双击收尾因此失效。
@@ -1383,6 +1400,8 @@ pub fn sync_screen_to_cursor(hwnd: HWND) -> bool {
             }
         }
         crate::history::clear();
+        // 换屏等于换画布：擦除记录属于上一块屏的坐标系，跟着一起清
+        erase_clear();
         reset_shape_indices();
         reset_transient();
         SCR_X = r.left;
@@ -1609,6 +1628,15 @@ pub fn repaint(hwnd: HWND) {
         }
 
         f.fix_alpha();
+        // 橡皮擦：图元已经画完了，把擦过的位置改成透明——图元还在，只是看不见
+        apply_erasures(
+            f,
+            if CLICK_THROUGH || watermark_layer {
+                BG_RGB
+            } else {
+                BG_PIXEL
+            },
+        );
         f.present(hwnd);
     }
     // 画布和工具条都在 TOPMOST 带里，任何一次重排（比如文字框被销毁）
@@ -2586,6 +2614,8 @@ pub fn clear_all() {
     }
     reset_shape_indices();
     reset_transient();
+    // 图元全清了，擦除记录也一起清（撤销时由快照把它带回来）
+    erase_clear();
     // 图元全清了，放大镜底片也没用了
     drop_snapshot();
     repaint_global();
@@ -3460,6 +3490,130 @@ fn erase_at(st: &mut AppState, p: Point) {
         }
     }
 }
+
+// ---------- 橡皮擦：只擦像素，不删图元 ----------
+
+/// 一笔擦除：沿拖动路径把像素擦回透明。图元本身保留，
+/// 所以擦掉的内容还能靠撤销回来（撤销栈里带着擦除记录）。
+#[derive(Clone)]
+pub struct EraseStroke {
+    pub pts: Vec<(f32, f32)>,
+    pub r: f32,
+}
+
+static mut ERASURES: Vec<EraseStroke> = Vec::new();
+/// 正在拖的这一笔的下标（usize::MAX = 没在擦）
+static mut ERASE_CUR: usize = usize::MAX;
+
+pub fn erase_save() -> Vec<EraseStroke> {
+    unsafe { ERASURES.clone() }
+}
+
+pub fn erase_restore(v: Vec<EraseStroke>) {
+    unsafe {
+        ERASURES = v;
+        ERASE_CUR = usize::MAX;
+    }
+}
+
+/// 换屏 / 清空画布：擦除记录跟着一起回收
+pub fn erase_clear() {
+    unsafe {
+        ERASURES.clear();
+        ERASE_CUR = usize::MAX;
+    }
+}
+
+pub fn erasing() -> bool {
+    unsafe { ERASE_CUR != usize::MAX }
+}
+
+fn erase_stroke(r: f32, p: Point) {
+    unsafe {
+        if ERASE_CUR == usize::MAX {
+            ERASURES.push(EraseStroke {
+                pts: vec![(p.x, p.y)],
+                r,
+            });
+            ERASE_CUR = ERASURES.len() - 1;
+        } else if let Some(s) = ERASURES.last_mut() {
+            // 同一个点不重复记，省内存也省重绘
+            let dup = s
+                .pts
+                .last()
+                .map(|q| (q.0 - p.x).abs() + (q.1 - p.y).abs() < 1.5)
+                .unwrap_or(false);
+            if !dup {
+                s.pts.push((p.x, p.y));
+            }
+        }
+    }
+}
+
+fn erase_stroke_end() {
+    unsafe {
+        ERASE_CUR = usize::MAX;
+    }
+}
+
+/// 把已记录的擦除笔画重放到帧缓冲上（每次整屏重绘都要跑一遍）。
+///
+/// 直接改 DIB 像素：图元照常画出来，再把擦过的地方按背景色抹掉，
+/// 于是「图元还在、只是看不见」——撤销时把这条记录去掉，内容自然回来。
+unsafe fn apply_erasures(f: &Frame, bg: u32) {
+    if ERASURES.is_empty() {
+        return;
+    }
+    f.flush();
+    let w = f.w as usize;
+    let h = f.h as usize;
+    let px = f.pixels();
+    for s in ERASURES.iter() {
+        let rad = s.r;
+        let rad2 = rad * rad;
+        let step = (rad * 0.6).max(1.0);
+        // 相邻两点之间线性插值，快速拖动也不会留下断续的圆点
+        let mut prev: Option<(f32, f32)> = None;
+        for &(x, y) in s.pts.iter() {
+            if let Some((px0, py0)) = prev {
+                let dx = x - px0;
+                let dy = y - py0;
+                let len = (dx * dx + dy * dy).sqrt();
+                let n = (len / step).ceil() as i32;
+                for i in 0..=n {
+                    let t = if n == 0 { 0.0 } else { i as f32 / n as f32 };
+                    punch(px, w, h, px0 + dx * t, py0 + dy * t, rad2, bg);
+                }
+            } else {
+                punch(px, w, h, x, y, rad2, bg);
+            }
+            prev = Some((x, y));
+        }
+    }
+}
+
+/// 在 (cx,cy) 画一个半径 r 的圆孔：圆内像素统一写成背景色
+fn punch(px: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, r2: f32, bg: u32) {
+    let x0 = (cx - r2.sqrt()).floor().max(0.0) as usize;
+    let x1 = ((cx + r2.sqrt()).ceil() as i64).clamp(0, w as i64) as usize;
+    let y0 = (cy - r2.sqrt()).floor().max(0.0) as usize;
+    let y1 = ((cy + r2.sqrt()).ceil() as i64).clamp(0, h as i64) as usize;
+    for y in y0..y1 {
+        let dy = y as f32 - cy;
+        let dy2 = dy * dy;
+        if dy2 > r2 {
+            continue;
+        }
+        let base = y * w;
+        for x in x0..x1 {
+            let dx = x as f32 - cx;
+            if dx * dx + dy2 <= r2 {
+                px[base + x] = bg;
+            }
+        }
+    }
+}
+
 
 fn hit_shape(shapes: &[Shape], p: Point) -> Option<usize> {
     for i in (0..shapes.len()).rev() {
