@@ -1,6 +1,6 @@
 [package]
 name = "screenmarker"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 # 构建脚本与图标资源统一放在 res/（路径均相对包根）
@@ -28,6 +28,7 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Networking_WinInet",
 ] }
 
 [profile.release]

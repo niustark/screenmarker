@@ -25,6 +25,7 @@ mod textedit;
 mod cursor;
 mod about;
 mod pencil;
+mod update;
 
 use shape::*;
 use toolbar::Toolbar;
@@ -121,6 +122,9 @@ fn main() -> Result<()> {
         let toolbar = Toolbar::new(hinstance, state.clone(), canvas.hwnd())?;
         // 让画布知道工具条位置，显示时插到它下面（避免画布盖住工具条）
         canvas::set_toolbar(toolbar.hwnd());
+
+        // 版本检查：查完把结果投给工具条（后台线程，不阻塞消息循环）
+        update::start(toolbar.hwnd());
 
         // 注册全局钩子
         hooks::install(hinstance, state.clone(), canvas.hwnd(), toolbar.hwnd())?;

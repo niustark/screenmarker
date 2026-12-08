@@ -187,6 +187,8 @@ enum Action {
     Redo,
     Clear,
     Select,
+    /// 「发现新版本」横幅（只在有新版本时才出现在布局里）
+    Update,
 }
 
 /// 悬停提示文案：<名称>｜<作用>。分隔线和当前已删掉的按钮不给提示。
@@ -217,6 +219,7 @@ fn tip_for_action(a: Action) -> Option<&'static str> {
         Action::Redo => "重做｜把刚撤销的那一步再做回来",
         Action::Clear => "清空｜清掉屏幕上所有图元",
         Action::Select => "选择｜点选图元后可拖动、缩放",
+        Action::Update => "新版本｜点击用浏览器打开下载页",
         Action::Separator => return None,
     })
 }
@@ -306,15 +309,25 @@ fn layout(s: f32) -> (i32, i32, Vec<(RECT, Action)>) {
 
     let mut items: Vec<(RECT, Action)> = Vec::new();
 
+    // 有了新版本就在最上面挂一条横幅：两行按钮整体下移一格。
+    // 没有新版本时 upd_h = 0，布局和原来完全一致，锚点计算不受影响。
+    let upd_h = if crate::update::has_update() {
+        (28.0 * s) as i32
+    } else {
+        0
+    };
+    let top_off = if upd_h > 0 { upd_h + row_gap } else { 0 };
+    let y1 = pad + top_off;
+
     // 上行：工具
     for (i, (t, _)) in TOOLS.iter().enumerate() {
         let x = pad + (i as i32) * (b_w + gap);
-        items.push((rect(x, pad, b_w, b_h), Action::Tool(*t)));
+        items.push((rect(x, y1, b_w, b_h), Action::Tool(*t)));
     }
     let row1_end = pad + (TOOLS.len() as i32) * b_w + (TOOLS.len() as i32 - 1) * gap;
 
     // 下行
-    let y2 = pad + b_h + row_gap;
+    let y2 = y1 + b_h + row_gap;
     let mut x = pad;
 
     // 主图标
@@ -373,7 +386,12 @@ fn layout(s: f32) -> (i32, i32, Vec<(RECT, Action)>) {
     }
 
     let w = row1_end.max(row2_end) + pad;
-    let h = pad * 2 + b_h * 2 + row_gap;
+    let h = pad * 2 + b_h * 2 + row_gap + top_off;
+
+    // 横幅固定在面板顶端：新版本的提示先被看到，两行按钮在它下面
+    if upd_h > 0 {
+        items.push((rect(pad, pad, w - pad * 2, upd_h), Action::Update));
+    }
     (w, h, items)
 }
 
@@ -385,6 +403,8 @@ fn layout(s: f32) -> (i32, i32, Vec<(RECT, Action)>) {
 /// 条目用 Box::leak 常驻（最多几个槽，随进程退出回收）。
 struct LayoutEntry {
     key: u32,
+    /// 算这份布局时有没有「新版本横幅」——同一缩放比下横幅出现/消失会改高度
+    upd: bool,
     w: i32,
     h: i32,
     items: Vec<(RECT, Action)>,
@@ -397,11 +417,12 @@ fn layout_cached(s: f32) -> &'static LayoutEntry {
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = slots.iter().find(|e| e.key == key) {
+    let upd = crate::update::has_update();
+    if let Some(e) = slots.iter().find(|e| e.key == key && e.upd == upd) {
         return *e;
     }
     let (w, h, items) = layout(s);
-    let e: &'static LayoutEntry = Box::leak(Box::new(LayoutEntry { key, w, h, items }));
+    let e: &'static LayoutEntry = Box::leak(Box::new(LayoutEntry { key, upd, w, h, items }));
     slots.push(e);
     e
 }
@@ -451,6 +472,72 @@ unsafe fn round_outline(hdc: HDC, r: RECT, border: COLORREF, border_w: f32, radi
     SelectObject(hdc, ob);
     SelectObject(hdc, op);
     DeleteObject(HGDIOBJ(pen.0));
+}
+
+/// 实心圆点（画小红点用；不描边，避免超采样下出现一圈灰边）
+unsafe fn solid_circle(hdc: HDC, cx: i32, cy: i32, d: i32, col: COLORREF) {
+    let br = CreateSolidBrush(col);
+    let ob = SelectObject(hdc, HGDIOBJ(br.0));
+    let op = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let r = (d / 2).max(1);
+    let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+    DeleteObject(HGDIOBJ(br.0));
+}
+
+/// 清屏？不——这是「有新版本」的小红点。
+/// 收纳态下这是唯一的新版本提示：点主图标展开就能看到完整横幅。
+/// 位置放在整个小方块的右上角（而不是图标里的右上角）：铅笔图标本身
+/// 右上方就有浅色橡皮头，红点画在图标上会糊成一团看不出来。
+unsafe fn draw_update_dot(hdc: HDC, rc: RECT, s: f32) {
+    let ring = (3.0 * s) as i32;
+    let d = (10.0 * s).max(7.0 * s) as i32;
+    let cx = rc.right - (9.0 * s) as i32;
+    let cy = rc.top + (9.0 * s) as i32;
+    // 先垫一圈白，红点落在图标 / 圆角边上时才有边界
+    solid_circle(hdc, cx, cy, d + ring * 2, c(0xFF, 0xFF, 0xFF));
+    solid_circle(hdc, cx, cy, d, accent());
+}
+
+/// 「发现新版本」横幅：浅红底 + 品牌红文字，整条可点
+unsafe fn draw_update_banner(hdc: HDC, r: RECT, s: f32) {
+    round_tile(hdc, r, c(0xFF, 0xF3, 0xF2), c(0xFF, 0xCB, 0xC9), 1.0, 8.0, s);
+    let text = match crate::update::banner_text() {
+        Some(t) => t,
+        None => return,
+    };
+    let px = ((r.bottom - r.top) as f32 * 0.56).max(9.0 * s);
+    let font = CreateFontW(
+        -(px as i32).max(9),
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        0,
+        0,
+        w!("Microsoft YaHei"),
+    );
+    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+    SetBkMode(hdc, TRANSPARENT);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let mut rr = r;
+    SetTextColor(hdc, accent());
+    DrawTextW(
+        hdc,
+        &mut wide,
+        &mut rr,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    SelectObject(hdc, old_font);
+    DeleteObject(HGDIOBJ(font.0));
 }
 
 /// 面板背景：官网同款 #fbfcfe → #eef1f6 竖向渐变。
@@ -784,6 +871,9 @@ unsafe fn paint_content(
         let side = side.min(w).min(h);
         let r = rect((w - side) / 2, (h - side) / 2, side, side);
         draw_pencil(hdc, r, s);
+        if crate::update::has_update() {
+            draw_update_dot(hdc, rc, s);
+        }
         return;
     }
 
@@ -815,6 +905,7 @@ unsafe fn paint_content(
                 icons::draw_tool_icon(hdc, icon_rect(r, s), t, ink);
             }
             Action::Main => draw_pencil(hdc, r, s),
+            Action::Update => draw_update_banner(hdc, r, s),
             Action::ColorIdx(i) => draw_swatch(hdc, r, PALETTE[i], PALETTE[i] == color, s),
             Action::WidthPreview => {
                 if tool == Tool::Text {
@@ -1216,6 +1307,11 @@ unsafe extern "system" fn toolbar_wndproc(
             }
             LRESULT(0)
         }
+        // 后台线程查完版本：布局里多了一条横幅，重排窗口并重绘
+        crate::update::WM_APP_UPDATE => {
+            shrink_after_update(hwnd);
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -1232,11 +1328,13 @@ unsafe extern "system" fn toolbar_wndproc(
             // 状态签名：仅当尺寸或 tool/color/width 变化才重画内容，
             // 否则直接复用已缓存的 4x 位图，避免每次 WM_PAINT 重光栅化所有按钮。
             let sig = if state_ptr.is_null() {
-                (0u8, 0u8, 0u32, 0i32, w, h, HOVER_IDX)
+                (crate::update::has_update() as u8, 0u8, 0u32, 0i32, w, h, HOVER_IDX)
             } else {
                 let st = (*state_ptr).borrow();
                 (
-                    EXPANDED as u8,
+                    // 第 0 位 = 展开态，第 1 位 = 有新版本横幅。
+                    // 横幅出现 / 消失必须让签名变化，否则会一直复用旧位图。
+                    (EXPANDED as u8) | ((crate::update::has_update() as u8) << 1),
                     tool_id(st.tool),
                     st.color.0,
                     (st.width * 100.0) as i32,
@@ -1564,6 +1662,14 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
         Action::Main => {
             toggle_expanded(hwnd);
         }
+        Action::Update => {
+            // 只打开浏览器，不在这里做任何「下载 / 替换」动作
+            crate::update::open_download_page();
+            // 点完就收回主图标：画布随之隐藏 / 穿透，浏览器立刻可点。
+            // 不收回的话全屏画布会盖在浏览器上，用户「点不动」。
+            collapse_to_icon();
+            return;
+        }
         Action::ColorIdx(i) => {
             // 只有真的会改到已画图元（序号 / 水印）时才记一步，单纯换色留到下一笔
             canvas::mark_style();
@@ -1620,6 +1726,27 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
     InvalidateRect(hwnd, None, true);
 }
 
+/// 横幅出现 / 消失后按新高度重排窗口。
+/// 收纳态是固定的小方块（红点画在图标上），尺寸不变，不用动。
+///
+/// 关键：**窗口往下长，而不是往上缩**。横幅在顶部，如果按左上角为锚点，
+/// 高度一变两行按钮就整体上下跳一截（用户看到的就是「工具条自己往上走了」）。
+/// 这里用底边作锚点：底边不动，按钮原地不动，只有顶部多出 / 少掉一条横幅。
+unsafe fn shrink_after_update(hwnd: HWND) {
+    if EXPANDED {
+        let mut wr = RECT::default();
+        GetWindowRect(hwnd, &mut wr);
+        let (w, h) = expanded_size();
+        let old_h = wr.bottom - wr.top;
+        let y = wr.top + (old_h - h);
+        SetWindowPos(hwnd, HWND_TOPMOST, wr.left, y, w, h, SWP_NOACTIVATE);
+        apply_round_region(hwnd, w, h);
+        WIN_W = w;
+        WIN_H = h;
+    }
+    InvalidateRect(hwnd, None, true);
+}
+
 /// 让工具条重新浮到画布上面（两者都是 TOPMOST，后设置的在上）
 unsafe fn raise_above_canvas(hwnd: HWND) {
     SetWindowPos(
@@ -1670,37 +1797,28 @@ unsafe fn toggle_expanded(hwnd: HWND) {
     }
     let mut wr = RECT::default();
     GetWindowRect(hwnd, &mut wr);
-    // 主图标中心（收纳前后保持不动，避免「跳」）
-    let items = &layout_cached(SCALE).items;
-    let main_r = items
-        .iter()
-        .find(|(_, a)| *a == Action::Main)
-        .map(|(r, _)| *r)
-        .unwrap_or(rect(0, 0, (BTN * SCALE) as i32, (BTN * SCALE) as i32));
 
-    // 关键：两种状态算锚点的方式不同。
-    //   展开态 —— 主图标在第二行第一格，中心 = 窗口原点 + main_r 中心
-    //   收纳态 —— 窗口只有 52×52，图标画在正中，中心 = 窗口中心
-    // 之前两种状态都用 main_r 算，收纳态窗口矮了 44px，
-    // anchor 就多算了 44，于是每次展开都往下跳一行。
-    let was_expanded = EXPANDED;
-    let (anchor_x, anchor_y) = if was_expanded {
-        (
-            wr.left + (main_r.left + main_r.right) / 2,
-            wr.top + (main_r.top + main_r.bottom) / 2,
-        )
-    } else {
-        ((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2)
-    };
-
+    // 展开 / 收纳统一用「面板左下角 = 主图标那一格的左下角」来定位：
+    //   展开 —— 图标左边缘不动，面板向右、向上长出来
+    //   收纳 —— 面板右下往上收，图标回到面板左下角
+    // 两者互为逆操作，图标永远贴在原来面板的底边。
+    //
+    // 之前是「主图标中心 + 布局偏移」反推窗口原点，而横幅在不在会让布局整体
+    // 下移 / 回位，点完提示（横幅消失）后再收，算出来的位置就比实际图标高一截，
+    // 于是图标从任务栏边上飘起来。改用窗口自身的左边 / 底边当锚点，跟布局无关。
     EXPANDED = !EXPANDED;
     if EXPANDED {
         let (w, h) = expanded_size();
+        // 面板比图标大一圈，有横幅时更高：贴着屏幕边上的图标展开后，
+        // 面板会有一截跑到屏幕外（横幅正好被切掉）。夹一下保证整块都在屏内。
+        let (mx, my, mw, mh) = canvas::screen_bounds();
+        let nx = wr.left.clamp(mx, (mx + mw - w).max(mx));
+        let ny = (wr.bottom - h).clamp(my, (my + mh - h).max(my));
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            anchor_x - main_r.left - (main_r.right - main_r.left) / 2,
-            anchor_y - main_r.top - (main_r.bottom - main_r.top) / 2,
+            nx,
+            ny,
             w,
             h,
             SWP_SHOWWINDOW,
@@ -1734,11 +1852,13 @@ unsafe fn toggle_expanded(hwnd: HWND) {
         }
     } else {
         let s = collapsed_size();
+        // 图标左下角对齐面板左下角（与展开互为逆操作）：从展开收回去，
+        // 图标正好落在原来面板的底边，不会凭空上浮一段。
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            anchor_x - s / 2,
-            anchor_y - s / 2,
+            wr.left,
+            wr.bottom - s,
             s,
             s,
             SWP_SHOWWINDOW,
