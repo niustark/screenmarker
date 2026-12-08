@@ -3,19 +3,24 @@ use super::*;
 
 /// 聚光灯是否处于「按下拖动」中
 pub(crate) static mut SPOT_DRAG: bool = false;
-/// 聚光灯是否处于「拖圆周改半径」中
+/// 聚光灯是否处于「拖边框改大小」中
 pub(crate) static mut SPOT_RESIZE: bool = false;
+/// 聚光灯拖动的上一个鼠标位置（按位移挪框，避免框跳到光标下）
+pub(crate) static mut SPOT_P0: Option<Point> = None;
 
-/// 聚光灯：单击就给的默认半径（像素）
-pub(crate) const SPOT_DEFAULT: f32 = 150.0;
-/// 聚光灯半径的上下限
-pub(crate) const SPOT_MIN: f32 = 20.0;
+/// 聚光灯：点一下就给的默认外框（像素）
+pub(crate) const SPOT_DEF_W: f32 = 320.0;
+pub(crate) const SPOT_DEF_H: f32 = 200.0;
+/// 聚光灯外框的圆角半径
+pub(crate) const SPOT_CORNER: f32 = 28.0;
+/// 聚光灯宽高的上下限
+pub(crate) const SPOT_MIN: f32 = 60.0;
 pub(crate) const SPOT_MAX: f32 = 4000.0;
 /// 每格滚轮缩放的比例（乘性缩放比加减固定值手感更均匀）
 pub(crate) const SPOT_ZOOM: f32 = 1.10;
 
-/// 滚轮缩放聚光灯半径（由全局滚轮钩子在 Spotlight 工具下调用）。
-/// 优先缩放选中的那个，没选中就缩放最后画的那个。
+/// 滚轮缩放聚光灯框（由全局滚轮钩子在 Spotlight 工具下调用）。
+/// 优先缩放选中的那个，没选中就缩放最后画的那个。中心保持不动，宽高等比缩放。
 pub fn zoom_spotlight(up: bool) {
     let sp = st_ptr();
     if sp.is_null() {
@@ -37,10 +42,17 @@ pub fn zoom_spotlight(up: bool) {
                 .rposition(|s| matches!(s, Shape::Spotlight { .. }))
         });
         if let Some(i) = idx {
-            if let Some(Shape::Spotlight { radius, .. }) = st.shapes.get_mut(i) {
+            if let Some(Shape::Spotlight { rect, .. }) = st.shapes.get_mut(i) {
                 let k = if up { SPOT_ZOOM } else { 1.0 / SPOT_ZOOM };
-                *radius = (*radius * k).clamp(SPOT_MIN, SPOT_MAX);
-                crate::dbg::logf!("滚轮 聚光半径 r={:.0}", radius);
+                let cx = rect.x + rect.w / 2.0;
+                let cy = rect.y + rect.h / 2.0;
+                let nw = (rect.w * k).clamp(SPOT_MIN, SPOT_MAX);
+                let nh = (rect.h * k).clamp(SPOT_MIN, SPOT_MAX);
+                rect.x = cx - nw / 2.0;
+                rect.y = cy - nh / 2.0;
+                rect.w = nw;
+                rect.h = nh;
+                crate::dbg::logf!("滚轮 聚光框 {:.0}x{:.0}", nw, nh);
                 changed = true;
             }
         }

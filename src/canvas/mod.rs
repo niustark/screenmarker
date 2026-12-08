@@ -324,8 +324,8 @@ unsafe extern "system" fn canvas_wndproc(
                     POLY_RUBBER = Some(p);
                 }
                 Tool::Spotlight => {
-                    // 聚光灯全屏只要一个圆：已经有就把它挪到点击处，不再生成第二个。
-                    // 按在圆周上则是「拉边改半径」，圆心不动。
+                    // 聚光灯全屏只要一个框：已经有就复用，按在边框上 = 改大小，
+                    // 按在框内 = 整体挪动；没有就按默认大小生成一个圆角矩形。
                     mark();
                     let (idx, resize) = {
                         let mut st = (*state_ptr).borrow_mut();
@@ -336,26 +336,20 @@ unsafe extern "system" fn canvas_wndproc(
                         match exist {
                             Some(i) => {
                                 let mut rs = false;
-                                if let Some(Shape::Spotlight { center, radius }) = st.shapes.get(i) {
-                                    let d = ((p.x - center.x).powi(2)
-                                        + (p.y - center.y).powi(2))
-                                    .sqrt();
-                                    rs = (d - *radius).abs() <= 12.0;
-                                }
-                                if !rs {
-                                    if let Some(Shape::Spotlight { center, .. }) =
-                                        st.shapes.get_mut(i)
-                                    {
-                                        center.x = p.x;
-                                        center.y = p.y;
-                                    }
+                                if let Some(Shape::Spotlight { rect, .. }) = st.shapes.get(i) {
+                                    rs = crate::render::handle_hit(*rect, p, 12.0) != 0;
                                 }
                                 (i, rs)
                             }
                             None => {
                                 st.shapes.push(Shape::Spotlight {
-                                    center: p,
-                                    radius: SPOT_DEFAULT,
+                                    rect: Rect {
+                                        x: p.x - SPOT_DEF_W / 2.0,
+                                        y: p.y - SPOT_DEF_H / 2.0,
+                                        w: SPOT_DEF_W,
+                                        h: SPOT_DEF_H,
+                                    },
+                                    corner: SPOT_CORNER,
                                 });
                                 (st.shapes.len() - 1, false)
                             }
@@ -364,6 +358,7 @@ unsafe extern "system" fn canvas_wndproc(
                     SELECTED = Some(idx);
                     SPOT_RESIZE = resize;
                     SPOT_DRAG = !resize;
+                    SPOT_P0 = Some(p);
                 }
                 Tool::Magnifier => {
                     // 同理：只保留一个圆，按圆周 = 调半径，按别处 = 挪圆心
@@ -475,11 +470,10 @@ unsafe extern "system" fn canvas_wndproc(
                         }
                     }
                     if !started {
-                        let idx = {
-                            let mut st = (*state_ptr).borrow_mut();
-                            mosaic_create(&mut st, p)
-                        };
-                        mosaic_refresh(idx);
+                        // 空白处按下：不立刻给默认框，改成「拖出一个矩形区域」，
+                        // 松手时 end_draw 才抓屏打码
+                        let mut st = (*state_ptr).borrow_mut();
+                        begin_draw(&mut st, p);
                     }
                 }
                 _ => {
@@ -601,28 +595,38 @@ unsafe extern "system" fn canvas_wndproc(
                     }
                 }
                 Tool::Spotlight => {
-                    // 拖着圆走 / 拉圆边改半径：始终只有这一个圆
+                    // 拖着框走 / 拉边框改大小：始终只有这一个框
                     if SPOT_DRAG || SPOT_RESIZE {
+                        let p0 = SPOT_P0.unwrap_or(p);
                         let mut changed = false;
                         {
                             let mut st = (*state_ptr).borrow_mut();
                             if let Some(i) = SELECTED {
-                                if let Some(Shape::Spotlight { center, radius }) =
+                                if let Some(Shape::Spotlight { rect, .. }) =
                                     st.shapes.get_mut(i)
                                 {
                                     if SPOT_RESIZE {
-                                        let d = ((p.x - center.x).powi(2)
-                                            + (p.y - center.y).powi(2))
-                                        .sqrt();
-                                        *radius = d.clamp(SPOT_MIN, SPOT_MAX);
+                                        // 中心不动，宽高跟着鼠标到中心的距离走
+                                        let cx = rect.x + rect.w / 2.0;
+                                        let cy = rect.y + rect.h / 2.0;
+                                        let nw = ((p.x - cx).abs() * 2.0)
+                                            .clamp(SPOT_MIN, SPOT_MAX);
+                                        let nh = ((p.y - cy).abs() * 2.0)
+                                            .clamp(SPOT_MIN, SPOT_MAX);
+                                        rect.x = cx - nw / 2.0;
+                                        rect.y = cy - nh / 2.0;
+                                        rect.w = nw;
+                                        rect.h = nh;
                                     } else {
-                                        center.x = p.x;
-                                        center.y = p.y;
+                                        // 按位移整体挪，抓哪儿拖哪儿，不会跳到光标下
+                                        rect.x += p.x - p0.x;
+                                        rect.y += p.y - p0.y;
                                     }
                                     changed = true;
                                 }
                             }
                         }
+                        SPOT_P0 = Some(p);
                         if changed {
                             request_repaint(hwnd);
                         }
@@ -673,6 +677,12 @@ unsafe extern "system" fn canvas_wndproc(
                             }
                             request_repaint(hwnd);
                         }
+                    } else if unsafe { CURRENT_DRAWING.is_some() } {
+                        // 空白处按下拖出来的新框：跟着光标改尺寸，虚线框实时预览
+                        let mut st = (*state_ptr).borrow_mut();
+                        update_draw(&mut st, p);
+                        drop(st);
+                        request_repaint(hwnd);
                     }
                 }
                 Tool::Polyline => {}
@@ -725,6 +735,17 @@ unsafe extern "system" fn canvas_wndproc(
                         if idx != usize::MAX {
                             mosaic_refresh(idx);
                         }
+                    } else {
+                        // 拖着新画的那一块：落定后把刚生成的框设成激活态
+                        let before = (*state_ptr).borrow().shapes.len();
+                        {
+                            let mut st = (*state_ptr).borrow_mut();
+                            end_draw(&mut st, p);
+                        }
+                        let after = (*state_ptr).borrow().shapes.len();
+                        if after > before {
+                            ACTIVE_MOSAIC = after - 1;
+                        }
                     }
                 }
                 Tool::None | Tool::Select => {
@@ -746,6 +767,7 @@ unsafe extern "system" fn canvas_wndproc(
                 Tool::Spotlight => {
                     SPOT_DRAG = false;
                     SPOT_RESIZE = false;
+                    SPOT_P0 = None;
                 }
                 Tool::Text => {
                     // 文字框拖动/缩放结束
@@ -778,9 +800,9 @@ unsafe extern "system" fn canvas_wndproc(
                 let st = (*state_ptr).borrow();
                 for s in st.shapes.iter() {
                     match s {
-                        Shape::Spotlight { center, radius } => crate::dbg::logf!(
-                            "几何 聚光 center=({:.0},{:.0}) r={:.0}",
-                            center.x, center.y, radius
+                        Shape::Spotlight { rect, corner } => crate::dbg::logf!(
+                            "几何 聚光 rect=({:.0},{:.0},{:.0},{:.0}) corner={:.0}",
+                            rect.x, rect.y, rect.w, rect.h, corner
                         ),
                         Shape::Magnifier {
                             center,
@@ -1046,11 +1068,11 @@ fn render_one(f: &Frame, sh: &Shape) {
                 255,
             );
         }
-        Shape::Spotlight { center, radius } => {
+        Shape::Spotlight { rect, corner } => {
             Renderer::with_override(f.dc(), MAGIC)
-                .spotlight_dim(*center, *radius, f.w, f.h);
+                .spotlight_dim(*rect, *corner, f.w, f.h);
             f.convert_magic((0.0, 0.0, f.w as f32, f.h as f32), (0, 0, 0), 150);
-            Renderer::new(f.dc()).spotlight_border(*center, *radius);
+            Renderer::new(f.dc()).spotlight_border(*rect, *corner);
         }
         _ => {
             // 用 GDI+ 抗锯齿画出来的图形，需要把边缘的混色还原成半透明，

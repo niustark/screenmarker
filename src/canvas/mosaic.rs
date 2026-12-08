@@ -11,8 +11,12 @@ pub(crate) static mut MZ_P0: Option<Point> = None;
 pub(crate) static mut MZ_RECT0: Option<Rect> = None;
 /// 马赛克框最小尺寸
 pub(crate) const MZ_MIN: f32 = 24.0;
-/// 马赛克框默认尺寸（宽度按需求翻倍，高度不变）
-pub(crate) const MZ_DEFAULT: (f32, f32) = (320.0, 90.0);
+
+/// 马赛克像素块的边长：跟着线宽走，但下限抬到 18，
+/// 不然细线宽下块太小，看着只是"有点糊"，达不到遮挡效果。
+pub(crate) fn mosaic_block(width: f32) -> i32 {
+    (width * 4.5).max(18.0) as i32
+}
 
 /// 选中的马赛克用滚轮改大小（马赛克工具下改的是当前激活的那个框）。
 ///
@@ -93,31 +97,6 @@ pub(crate) fn mosaic_handle(r: Rect, p: Point, tol: f32) -> u8 {
     m
 }
 
-/// 新建马赛克框：点一下就给一个 320×90 的虚线框，并立刻抓取该区域打码
-pub(crate) fn mosaic_create(st: &mut AppState, p: Point) -> usize {
-    unsafe {
-        let (sw, sh) = {
-            let (_, _, mw, mh) = screen_bounds();
-            (mw as f32, mh as f32)
-        };
-        let w = MZ_DEFAULT.0.min(sw);
-        let h = MZ_DEFAULT.1.min(sh);
-        let x = p.x.min((sw - w).max(0.0)).max(0.0);
-        let y = p.y.min((sh - h).max(0.0)).max(0.0);
-        st.shapes.push(Shape::Mosaic {
-            rect: Rect { x, y, w, h },
-            pixmap: None,
-            pixmap_w: 0,
-            pixmap_h: 0,
-        });
-        let idx = st.shapes.len() - 1;
-        ACTIVE_MOSAIC = idx;
-        // 马赛克也是「点一下直接落定」：除了自己的抓手索引，同时进通用选中态，
-        // 这样切到别的工具后仍能选中、拖动、拉手柄缩放它。
-        SELECTED = Some(idx);
-        idx
-    }
-}
 
 /// 按当前矩形重新抓屏打码。
 ///
@@ -134,7 +113,7 @@ pub(crate) fn mosaic_refresh(idx: usize) {
             return;
         }
         match st.shapes[idx] {
-            Shape::Mosaic { rect, .. } => (rect, (st.width * 2.0).max(8.0) as i32),
+            Shape::Mosaic { rect, .. } => (rect, mosaic_block(st.width)),
             _ => return,
         }
     };

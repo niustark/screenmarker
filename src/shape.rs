@@ -136,9 +136,12 @@ pub enum Shape {
         color: Color,
         width: f32,
     },
+    /// 聚光灯：把框外压暗，只留一个圆角矩形亮的区域。
     Spotlight {
-        center: Point,
-        radius: f32,
+        /// 亮区外框
+        rect: Rect,
+        /// 圆角半径
+        corner: f32,
     },
     /// 放大镜：圆形取景框。画面内容来自「进入标注时抓的整屏快照」，
     /// 由 canvas 全局保存一份，这里只记位置、半径和倍率。
@@ -191,12 +194,7 @@ impl Shape {
             Shape::Arrow { p1, p2, width, .. } => bbox_of_points(&[*p1, *p2], *width + 14.0),
             Shape::Polyline { points, width, .. } => bbox_of_points(points, *width + 6.0),
             Shape::Wavy { p1, p2, width, .. } => bbox_of_points(&[*p1, *p2], *width + 14.0),
-            Shape::Spotlight { center, radius } => Rect {
-                x: center.x - radius,
-                y: center.y - radius,
-                w: radius * 2.0,
-                h: radius * 2.0,
-            },
+            Shape::Spotlight { rect, .. } => *rect,
             Shape::Magnifier { center, radius, .. } => Rect {
                 x: center.x - radius,
                 y: center.y - radius,
@@ -223,11 +221,6 @@ impl Shape {
     /// 命中测试（点是否落在这个图形上）
     pub fn hit(&self, p: Point, tol: f32) -> bool {
         match self {
-            Shape::Spotlight { center, radius } => {
-                let dx = p.x - center.x;
-                let dy = p.y - center.y;
-                (dx * dx + dy * dy).sqrt() <= radius + tol
-            }
             Shape::Magnifier { center, radius, .. } => {
                 let dx = p.x - center.x;
                 let dy = p.y - center.y;
@@ -263,6 +256,7 @@ impl Shape {
             Shape::Rect { rect, .. }
             | Shape::Ellipse { rect, .. }
             | Shape::Mosaic { rect, .. }
+            | Shape::Spotlight { rect, .. }
             | Shape::Text { rect, .. } => {
                 rect.x += dx;
                 rect.y += dy;
@@ -279,7 +273,7 @@ impl Shape {
                     pt.y += dy;
                 }
             }
-            Shape::Spotlight { center, .. } | Shape::Magnifier { center, .. } => {
+            Shape::Magnifier { center, .. } => {
                 center.x += dx;
                 center.y += dy;
             }
@@ -328,9 +322,15 @@ impl Shape {
                 }
                 *width = (*width * ((sx + sy) / 2.0)).max(1.0);
             }
-            Shape::Spotlight { center, radius } | Shape::Magnifier { center, radius, .. } => {
+            Shape::Magnifier { center, radius, .. } => {
                 *center = m(*center);
                 *radius = (*radius * ((sx + sy) / 2.0)).max(1.0);
+            }
+            Shape::Spotlight { rect, corner } => {
+                let tl = m(Point::new(rect.x, rect.y));
+                let br = m(Point::new(rect.right(), rect.bottom()));
+                *rect = Rect::from_points(tl, br);
+                *corner = (*corner * ((sx + sy) / 2.0)).max(0.0);
             }
             Shape::Number { pos, radius, .. } => {
                 *pos = m(*pos);

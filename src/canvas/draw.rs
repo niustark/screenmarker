@@ -52,9 +52,14 @@ pub(crate) fn begin_draw(st: &mut AppState, p: Point) {
                 width: st.width,
             }),
             Tool::Spotlight => Some(Shape::Spotlight {
-                center: p,
-                // 一点下去就是个完整的圆，不用拖；之后滚轮调大小
-                radius: SPOT_DEFAULT,
+                // 跟矩形一样按住拖出一个框；松手时太小会被丢掉
+                rect: Rect {
+                    x: p.x,
+                    y: p.y,
+                    w: 0.0,
+                    h: 0.0,
+                },
+                corner: SPOT_CORNER,
             }),
             Tool::Magnifier => None, // 放大镜在 LBUTTONDOWN 里直接落图形
             Tool::Mosaic => Some(Shape::Mosaic {
@@ -169,15 +174,9 @@ pub(crate) fn update_draw(st: &mut AppState, p: Point) {
                 Shape::Arrow { p2, .. } | Shape::Wavy { p2, .. } => {
                     *p2 = p;
                 }
-                Shape::Spotlight { center, radius } => {
-                    // 聚光灯一点下去就是 SPOT_DEFAULT 的圆，主要靠滚轮缩放。
-                    // 这里保留「拖出去改半径」，但要求拖够距离才生效，
-                    // 否则手抖几像素就把圆缩成一个小点，很难用。
-                    let dx = p.x - center.x;
-                    let dy = p.y - center.y;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d > 30.0 {
-                        *radius = d.clamp(SPOT_MIN, SPOT_MAX);
+                Shape::Spotlight { rect, .. } => {
+                    if let Some(start) = DRAW_START {
+                        *rect = Rect::from_points(start, p);
                     }
                 }
                 Shape::Magnifier { center, radius, .. } => {
@@ -215,7 +214,8 @@ pub(crate) fn end_draw(st: &mut AppState, p: Point) {
                 let dy = p2.y - p1.y;
                 (dx * dx + dy * dy).sqrt() > 5.0
             }
-            Shape::Spotlight { radius, .. } | Shape::Magnifier { radius, .. } => *radius > 10.0,
+            Shape::Spotlight { rect, .. } => rect.w > 6.0 && rect.h > 6.0,
+            Shape::Magnifier { radius, .. } => *radius > 10.0,
             _ => true,
         };
         if !keep {
@@ -234,7 +234,7 @@ pub(crate) fn end_draw(st: &mut AppState, p: Point) {
                 );
                 show_canvas(hwnd_of());
                 if let Some((data, w, h)) = cap {
-                    let block = (st.width * 2.0).max(8.0) as i32;
+                    let block = mosaic_block(st.width);
                     let px = pixelate(&data, w, h, block);
                     sh = Shape::Mosaic {
                         rect,

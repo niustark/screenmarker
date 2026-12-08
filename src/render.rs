@@ -550,6 +550,9 @@ impl Renderer {
                 if let Some(px) = pixmap {
                     self.blit(px.as_slice(), *pixmap_w, *pixmap_h, *rect);
                 }
+                // 马赛克边框：虚线，和「拖动时拉出的虚线框」保持同一套视觉
+                self.dashed_rect(*rect, 0.0, Color::rgb(0x33, 0x38, 0x40), 4.0);
+                self.dashed_rect(*rect, 0.0, COLOR_WHITE, 2.0);
             }
         }
         None
@@ -635,15 +638,19 @@ impl Renderer {
     /// 聚光灯「调暗」区域（半透明，需配合 override 使用）
     ///
     /// 之前用「上下左右四个矩形」拼，圆外接框的四个角会漏掉不压暗，
-    /// 看起来就是一块亮方块套着一个圆。改成区域运算：整屏减去圆，一次填满。
-    pub fn spotlight_dim(&self, center: Point, radius: f32, sw: i32, sh: i32) {
+    /// 看起来就是一块亮方块套着一个圆。改成区域运算：整屏减去亮区，一次填满。
+    /// 亮区现在是圆角矩形（CreateRoundRectRgn）。
+    pub fn spotlight_dim(&self, rect: Rect, corner: f32, sw: i32, sh: i32) {
         unsafe {
             let full = CreateRectRgn(0, 0, sw, sh);
-            let hole = CreateEllipticRgn(
-                (center.x - radius) as i32,
-                (center.y - radius) as i32,
-                (center.x + radius) as i32,
-                (center.y + radius) as i32,
+            let c = corner.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+            let hole = CreateRoundRectRgn(
+                rect.x as i32,
+                rect.y as i32,
+                rect.right() as i32,
+                rect.bottom() as i32,
+                (c * 2.0) as i32,
+                (c * 2.0) as i32,
             );
             if full.is_invalid() || hole.is_invalid() {
                 // 只成功创建了其中一个时也要还回去
@@ -655,7 +662,7 @@ impl Renderer {
                 }
                 return;
             }
-            // RGN_DIFF：full 减去 hole，剩下的就是圆外面那圈
+            // RGN_DIFF：full 减去 hole，剩下的就是亮区外面那一圈
             let _ = CombineRgn(full, full, hole, RGN_DIFF);
             let b = self.brush(Color::argb(150, 0, 0, 0));
             let old = SelectObject(self.hdc, HGDIOBJ(b.0));
@@ -667,21 +674,62 @@ impl Renderer {
         }
     }
 
-    /// 聚光灯高亮圈
-    pub fn spotlight_border(&self, center: Point, radius: f32) {
-        let pen = self.pen_raw(COLOR_WHITE, 2);
-        self.stroke_ellipse(
-            pen,
-            Rect {
-                x: center.x - radius,
-                y: center.y - radius,
-                w: radius * 2.0,
-                h: radius * 2.0,
-            },
-        );
+    /// 聚光灯高亮边框：圆角矩形 + 虚线，先描一层深色再压一层白，
+    /// 无论底下是亮桌面还是暗窗口都看得见。
+    pub fn spotlight_border(&self, rect: Rect, corner: f32) {
+        self.dashed_rect(rect, corner, Color::rgb(0x33, 0x38, 0x40), 4.0);
+        self.dashed_rect(rect, corner, COLOR_WHITE, 2.0);
+    }
+
+    /// 沿折线路径画虚线：on 段实、off 段空，按累计长度切换。
+    /// 手动画短段而不用 PS_DOT：线宽 > 1 时 GDI 的点状笔画不出整齐的短划线。
+    pub fn dashed_path(&self, pts: &[Point], color: Color, width: f32, on: f32, off: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        let pen = self.pen_raw(color, width as i32);
+        let mut acc = 0.0f32;
+        let mut drawing = true;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+            if !(len > 0.001) {
+                continue;
+            }
+            let (dx, dy) = ((b.x - a.x) / len, (b.y - a.y) / len);
+            let mut t = 0.0f32;
+            while t < len - 0.001 {
+                let seg = if drawing { on } else { off };
+                let step = (seg - acc).min(len - t);
+                if drawing {
+                    self.line(
+                        pen,
+                        Point::new(a.x + dx * t, a.y + dy * t),
+                        Point::new(a.x + dx * (t + step), a.y + dy * (t + step)),
+                    );
+                }
+                t += step;
+                acc += step;
+                if acc >= seg - 0.001 {
+                    acc = 0.0;
+                    drawing = !drawing;
+                }
+            }
+        }
         unsafe {
             DeleteObject(HGDIOBJ(pen.0));
         }
+    }
+
+    /// 虚线直线段（折线工具的「下一点还没落定」预览用）
+    pub fn dashed_line(&self, a: Point, b: Point, color: Color, width: f32) {
+        self.dashed_path(&[a, b], color, width, 9.0, 7.0);
+    }
+
+    /// 虚线圆角矩形
+    pub fn dashed_rect(&self, r: Rect, corner: f32, color: Color, width: f32) {
+        let pts = round_rect_path(r, corner);
+        self.dashed_path(&pts, color, width, 9.0, 7.0);
     }
 
     fn arrow(&self, p1: Point, p2: Point, color: Color, width: f32) {
@@ -1461,4 +1509,39 @@ fn measure_ink(s: &str, font_size: i32) -> Option<(i32, i32, i32, i32)> {
             maxy - miny + 1,
         ))
     }
+}
+
+/// 圆角矩形的一圈取样点（上右下左四条边 + 四个圆角弧），用于手工画虚线。
+fn round_rect_path(r: Rect, corner: f32) -> Vec<Point> {
+    let c = corner.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    if c <= 0.5 {
+        return vec![
+            Point::new(r.x, r.y),
+            Point::new(r.right(), r.y),
+            Point::new(r.right(), r.bottom()),
+            Point::new(r.x, r.bottom()),
+            Point::new(r.x, r.y),
+        ];
+    }
+    let mut pts: Vec<Point> = Vec::with_capacity(48);
+    let arc = |cx: f32, cy: f32, a0: f32, a1: f32| -> Vec<Point> {
+        let steps = 8;
+        let mut v = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+            v.push(Point::new(cx + c * a.cos(), cy + c * a.sin()));
+        }
+        v
+    };
+    let q = std::f32::consts::FRAC_PI_2;
+    pts.push(Point::new(r.x + c, r.y));
+    pts.push(Point::new(r.right() - c, r.y));
+    pts.extend(arc(r.right() - c, r.y + c, -q, 0.0));
+    pts.push(Point::new(r.right(), r.bottom() - c));
+    pts.extend(arc(r.right() - c, r.bottom() - c, 0.0, q));
+    pts.push(Point::new(r.x + c, r.bottom()));
+    pts.extend(arc(r.x + c, r.bottom() - c, q, 2.0 * q));
+    pts.push(Point::new(r.x, r.y + c));
+    pts.extend(arc(r.x + c, r.y + c, 2.0 * q, 3.0 * q));
+    pts
 }

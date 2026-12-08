@@ -51,8 +51,7 @@ pub(crate) unsafe fn overlay_region(
             if !already_dashed {
                 let bb = match &st.shapes[idx] {
                     // 圆形图元只画圆周上的 4 个圆点
-                    Shape::Spotlight { center, radius }
-                    | Shape::Magnifier { center, radius, .. } => Rect {
+                    Shape::Magnifier { center, radius, .. } => Rect {
                         x: center.x - radius,
                         y: center.y - radius,
                         w: radius * 2.0,
@@ -187,8 +186,7 @@ pub(crate) unsafe fn draw_overlay(f: &Frame, state_ptr: *const RefCell<AppState>
                     if !already_dashed {
                         match &st.shapes[idx] {
                             // 圆形图元只画圆周上的 4 个圆点，不套外接方框
-                            Shape::Spotlight { center, radius }
-                            | Shape::Magnifier { center, radius, .. } => {
+                            Shape::Magnifier { center, radius, .. } => {
                                 Renderer::new(f.dc())
                                     .selection_circle(center.x, center.y, *radius);
                             }
@@ -212,20 +210,19 @@ pub(crate) unsafe fn draw_overlay(f: &Frame, state_ptr: *const RefCell<AppState>
 
     // 正在绘制的图形（实时预览）
     if let Some(sh) = &CURRENT_DRAWING {
-        render_one(f, sh);
+        match sh {
+            // 马赛克要松手才抓屏打码，拖动过程中只给一个虚线框
+            Shape::Mosaic { rect, .. } => {
+                Renderer::new(f.dc()).dashed_rect(*rect, 0.0, Color::rgb(0x33, 0x38, 0x40), 4.0);
+                Renderer::new(f.dc()).dashed_rect(*rect, 0.0, COLOR_WHITE, 2.0);
+            }
+            other => render_one(f, other),
+        }
     }
     if !CURRENT_POLY.is_empty() {
-        // 预览把「光标当前位置」也接上去，形成橡皮筋；
-        // 颜色/线宽取当前设置，所见即所得。
-        // 顶点缓冲复用同一块内存（每帧重排一遍），不再 clone 一条新 Vec。
-        let mut buf = std::mem::take(&mut POLY_PREVIEW);
-        buf.clear();
-        buf.extend_from_slice(&CURRENT_POLY);
-        if let Some(r) = POLY_RUBBER {
-            buf.push(r);
-        } else if buf.len() == 1 {
-            buf.push(buf[0]);
-        }
+        // 预览把「光标当前位置」也接上去，形成橡皮筋。
+        // 已经落定的那几段画实线，最后一截（下一点还没落定）画虚线，
+        // 一眼就能看出哪儿是定死的、哪儿还跟着光标飘。
         let (c, w) = if state_ptr.is_null() {
             (Color::rgb(255, 77, 79), 4.0)
         } else {
@@ -234,15 +231,29 @@ pub(crate) unsafe fn draw_overlay(f: &Frame, state_ptr: *const RefCell<AppState>
                 Err(_) => (Color::rgb(255, 77, 79), 4.0),
             }
         };
-        let preview = Shape::Polyline {
-            points: buf,
-            color: c,
-            width: w,
-        };
-        render_one(f, &preview);
-        // 渲染完把缓冲还回去，下一帧继续用同一块容量
-        if let Shape::Polyline { points, .. } = preview {
-            POLY_PREVIEW = points;
+        // 顶点缓冲复用同一块内存（每帧重排一遍），不再 clone 一条新 Vec
+        if CURRENT_POLY.len() >= 2 {
+            let mut buf = std::mem::take(&mut POLY_PREVIEW);
+            buf.clear();
+            buf.extend_from_slice(&CURRENT_POLY);
+            let solid = Shape::Polyline {
+                points: buf,
+                color: c,
+                width: w,
+            };
+            render_one(f, &solid);
+            // 渲染完把缓冲还回去，下一帧继续用同一块容量
+            if let Shape::Polyline { points, .. } = solid {
+                POLY_PREVIEW = points;
+            }
+        }
+        let rubber = POLY_RUBBER.or(if CURRENT_POLY.len() == 1 {
+            Some(CURRENT_POLY[0])
+        } else {
+            None
+        });
+        if let (Some(r), Some(last)) = (rubber, CURRENT_POLY.last()) {
+            Renderer::new(f.dc()).dashed_line(*last, r, c, w);
         }
         // 顶点小标记，方便看"下一点从哪出发"
         if let Some(last) = CURRENT_POLY.last() {

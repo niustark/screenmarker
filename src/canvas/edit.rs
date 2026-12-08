@@ -47,8 +47,7 @@ pub(crate) fn edit_selected_only(st: &mut AppState, p: Point) -> bool {
     let bb = st.shapes[idx].bbox();
     // 手柄优先（可能压在别的图元上），其后才是「落在图元内 = 整体移动」
     let mut mask = match &st.shapes[idx] {
-        Shape::Spotlight { center, radius }
-        | Shape::Magnifier { center, radius, .. } => {
+        Shape::Magnifier { center, radius, .. } => {
             crate::render::circle_handle_hit(center.x, center.y, *radius, p, 10.0)
         }
         _ => crate::render::handle_hit(bb, p, 8.0),
@@ -74,8 +73,7 @@ pub(crate) fn edit_begin(st: &mut AppState, p: Point) -> bool {
             // 手柄优先，且容差给得宽一点（10px 的方块 + 8px 余量）：
             // 实测 4px 时用户只要点偏 10px 就会变成「整体移动」，很难抓到角点。
             let mut mask = match &st.shapes[idx] {
-                Shape::Spotlight { center, radius }
-                | Shape::Magnifier { center, radius, .. } => {
+                Shape::Magnifier { center, radius, .. } => {
                     crate::render::circle_handle_hit(center.x, center.y, *radius, p, 10.0)
                 }
                 _ => crate::render::handle_hit(bb, p, 8.0),
@@ -141,10 +139,6 @@ pub(crate) fn edit_drag(st: &mut AppState, p: Point) -> bool {
     let mut sh = base;
     if mask == EDIT_MOVE {
         sh.translate(p.x - p0.x, p.y - p0.y);
-    } else if let Shape::Spotlight { center, radius } = &mut sh {
-        // 拖圆周上的控制点：圆心不动，半径跟着鼠标到圆心的距离走
-        let d = ((p.x - center.x).powi(2) + (p.y - center.y).powi(2)).sqrt();
-        *radius = d.clamp(SPOT_MIN, SPOT_MAX);
     } else if let Shape::Magnifier { center, radius, .. } = &mut sh {
         let d = ((p.x - center.x).powi(2) + (p.y - center.y).powi(2)).sqrt();
         *radius = d.clamp(MAG_MIN_R, MAG_MAX_R);
