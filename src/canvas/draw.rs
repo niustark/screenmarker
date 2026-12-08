@@ -146,7 +146,18 @@ pub(crate) fn update_draw(st: &mut AppState, p: Point) {
         }
         if let Some(sh) = &mut CURRENT_DRAWING {
             match sh {
-                Shape::Freehand { points, .. } => points.push(p),
+                Shape::Freehand { points, .. } => {
+                    // 按住 Shift = 画直线：只保留起点和当前点，中间的点全丢掉。
+                    // 松手前松开 Shift 的话，从当前点接着按自由笔画继续。
+                    if shift_down() {
+                        if points.len() >= 2 {
+                            points.truncate(1);
+                        }
+                        points.push(p);
+                    } else {
+                        points.push(p);
+                    }
+                }
                 Shape::Rect { rect, .. } | Shape::Ellipse { rect, .. } => {
                     if let Some(start) = DRAW_START {
                         // 按住 Shift = 正方形 / 正圆：长短边取同一个长度，
