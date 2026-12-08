@@ -976,6 +976,167 @@ unsafe fn apply_round_region(hwnd: HWND, w: i32, h: i32) {
     let _ = SetWindowRgn(hwnd, rgn, true);
 }
 
+/// 窗口的圆角半径（逻辑像素按当前缩放换算，且不超过短边一半）
+unsafe fn window_radius(w: i32, h: i32) -> f32 {
+    let r = (14.0 * SCALE).max(6.0);
+    r.min((w.min(h) / 2) as f32)
+}
+
+// ---------- per-pixel alpha 提交（圆角抗锯齿）----------
+//
+// 以前是靠 SetWindowRgn 裁圆角，那个区域是 1 位蒙版：圆角只有「在/不在」两种
+// 像素，边缘是一排台阶，放在深色背景上特别扎眼。改成 UpdateLayeredWindow
+// 提交一张 32 位带 alpha 的位图，圆角按覆盖率算 alpha，边缘才真正平滑。
+static mut LAYER_DC: isize = 0;
+static mut LAYER_BMP: isize = 0;
+static mut LAYER_BITS: *mut u32 = ptr::null_mut();
+static mut LAYER_W: i32 = 0;
+static mut LAYER_H: i32 = 0;
+
+/// 取（必要时重建）提交用的分层位图 DC
+unsafe fn layer_surface(w: i32, h: i32) -> HDC {
+    if LAYER_DC != 0 && LAYER_W == w && LAYER_H == h {
+        return HDC(LAYER_DC as *mut core::ffi::c_void);
+    }
+    if LAYER_DC != 0 {
+        DeleteDC(HDC(LAYER_DC as *mut core::ffi::c_void));
+        DeleteObject(HGDIOBJ(LAYER_BMP as *mut core::ffi::c_void));
+        LAYER_DC = 0;
+        LAYER_BMP = 0;
+        LAYER_BITS = ptr::null_mut();
+        LAYER_W = 0;
+        LAYER_H = 0;
+    }
+    if w <= 0 || h <= 0 {
+        return HDC(ptr::null_mut());
+    }
+    let screen = GetDC(None);
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // 负值 = 自上而下
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        bmiColors: [RGBQUAD::default(); 1],
+    };
+    let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+    let dib = match CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(d) => d,
+        Err(_) => {
+            ReleaseDC(None, screen);
+            return HDC(ptr::null_mut());
+        }
+    };
+    let mdc = CreateCompatibleDC(screen);
+    SelectObject(mdc, HGDIOBJ(dib.0));
+    ReleaseDC(None, screen);
+    LAYER_DC = mdc.0 as isize;
+    LAYER_BMP = dib.0 as isize;
+    LAYER_BITS = bits as *mut u32;
+    LAYER_W = w;
+    LAYER_H = h;
+    mdc
+}
+
+/// 把整张位图按「圆角矩形」的覆盖率算 alpha，并按 alpha 预乘 RGB。
+///
+/// 每像素取 4×4 个采样点算覆盖率，圆角边缘就有 17 档 alpha，
+/// 比起 1 位的 Rgn 台阶，肉眼几乎看不出锯齿。
+unsafe fn round_mask(w: i32, h: i32, radius: f32) {
+    if LAYER_BITS.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let px = std::slice::from_raw_parts_mut(LAYER_BITS, (w * h) as usize);
+    let r = radius.max(0.0);
+    let fw = w as f32;
+    let fh = h as f32;
+    const SUB: i32 = 4;
+    let units = (SUB * SUB) as u32;
+    for y in 0..h {
+        for x in 0..w {
+            // 完全落在直边区域内的像素直接给不透明，省掉采样
+            let px0 = if x as f32 >= r && (x as f32) <= fw - 1.0 - r
+                && y as f32 >= r && (y as f32) <= fh - 1.0 - r
+            {
+                255u32
+            } else {
+                let mut hit = 0u32;
+                for sy in 0..SUB {
+                    for sx in 0..SUB {
+                        let fx = x as f32 + (sx as f32 + 0.5) / SUB as f32;
+                        let fy = y as f32 + (sy as f32 + 0.5) / SUB as f32;
+                        // 圆心在「内缩 r 的矩形」上最近的那一点，距离 <= r 算在圆角内
+                        let cx = fx.clamp(r, (fw - r).max(r));
+                        let cy = fy.clamp(r, (fh - r).max(r));
+                        let dx = fx - cx;
+                        let dy = fy - cy;
+                        if dx * dx + dy * dy <= r * r {
+                            hit += 1;
+                        }
+                    }
+                }
+                hit * 255 / units
+            };
+            let p = &mut px[(y * w + x) as usize];
+            let v = *p;
+            if px0 >= 255 {
+                *p = 0xFF00_0000 | (v & 0x00FF_FFFF);
+            } else if px0 == 0 {
+                *p = 0;
+            } else {
+                let rr = ((v & 0xFF) * px0 / 255) & 0xFF;
+                let gg = (((v >> 8) & 0xFF) * px0 / 255) & 0xFF;
+                let bb = (((v >> 16) & 0xFF) * px0 / 255) & 0xFF;
+                *p = (px0 << 24) | (bb << 16) | (gg << 8) | rr;
+            }
+        }
+    }
+}
+
+/// 把当前的 LAYER 位图提交给窗口（整体透明度取 FADE_CUR）
+unsafe fn present_layer(hwnd: HWND) {
+    if LAYER_DC == 0 {
+        return;
+    }
+    let screen = GetDC(None);
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() {
+        ReleaseDC(None, screen);
+        return;
+    }
+    let pt_dst = POINT {
+        x: wr.left,
+        y: wr.top,
+    };
+    let size = SIZE {
+        cx: LAYER_W,
+        cy: LAYER_H,
+    };
+    let pt_src = POINT { x: 0, y: 0 };
+    let bf = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: FADE_CUR.clamp(0, 255) as u8,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        screen,
+        Some(&pt_dst),
+        Some(&size),
+        HDC(LAYER_DC as *mut core::ffi::c_void),
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&bf),
+        ULW_ALPHA,
+    );
+    ReleaseDC(None, screen);
+}
+
 // ---------- 工具按钮悬停说明 ----------
 //
 // 与收纳态那个已删除的气泡不同：这里是展开后逐个按钮讲功能。
@@ -1177,7 +1338,7 @@ unsafe fn start_first_run_peek(hwnd: HWND) {
 
     // 先按收纳态的半透明亮相，再淡入到全不透明 —— 直接「啪」地铺开太生硬
     FADE_CUR = 180;
-    SetLayeredWindowAttributes(hwnd, COLORREF(0), 180, LWA_ALPHA);
+    InvalidateRect(hwnd, None, true);
     start_fade(hwnd, 255);
     SetTimer(hwnd, HINT_TIMER_ID, HINT_HOLD_MS, None);
 }
@@ -1215,8 +1376,7 @@ unsafe fn peek_finish_now(hwnd: HWND) {
     let cy = wr.top + (main_r.top + main_r.bottom) / 2;
 
     SetWindowPos(hwnd, HWND_TOPMOST, cx - s / 2, cy - s / 2, s, s, SWP_SHOWWINDOW);
-    SetLayeredWindowAttributes(hwnd, COLORREF(0), 180, LWA_ALPHA);
-    apply_round_region(hwnd, s, s);
+    FADE_CUR = 180;
     WIN_W = s;
     WIN_H = s;
     InvalidateRect(hwnd, None, true);
@@ -1243,7 +1403,8 @@ unsafe fn step_fade(hwnd: HWND) {
     } else {
         FADE_CUR -= FADE_STEP_ALPHA;
     }
-    SetLayeredWindowAttributes(hwnd, COLORREF(0), FADE_CUR.clamp(0, 255) as u8, LWA_ALPHA);
+    // 整体透明度改了，直接把已渲染好的位图重新提交一次（不必重画面板）
+    present_layer(hwnd);
     if FADE_CUR == FADE_TARGET {
         finish_fade(hwnd);
     }
@@ -1314,7 +1475,9 @@ unsafe extern "system" fn toolbar_wndproc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            // 真正的绘制走「4x 超采样 → 分层位图 → UpdateLayeredWindow」，
+            // 窗口 DC 只用来 BeginPaint/EndPaint 配平消息
+            let _hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1);
@@ -1324,7 +1487,8 @@ unsafe extern "system" fn toolbar_wndproc(
             // 再用 HALFTONE 平均采样缩回原尺寸 —— 等于手工做了抗锯齿，
             // 图标边缘和小数字都不会再有锯齿。
             const SS: i32 = 4;
-            let mdc = ss_surface(hdc, w * SS, h * SS);
+            let screen = GetDC(None);
+            let mdc = ss_surface(screen, w * SS, h * SS);
             // 状态签名：仅当尺寸或 tool/color/width 变化才重画内容，
             // 否则直接复用已缓存的 4x 位图，避免每次 WM_PAINT 重光栅化所有按钮。
             let sig = if state_ptr.is_null() {
@@ -1347,10 +1511,18 @@ unsafe extern "system" fn toolbar_wndproc(
                 paint_content(mdc, rect(0, 0, w * SS, h * SS), SCALE * SS as f32, state_ptr);
                 TB_SIG = sig;
             }
-            let old_mode = SetStretchBltMode(hdc, HALFTONE);
-            let _ = SetBrushOrgEx(hdc, 0, 0, None);
-            let _ = StretchBlt(hdc, 0, 0, w, h, mdc, 0, 0, w * SS, h * SS, SRCCOPY);
-            SetStretchBltMode(hdc, STRETCH_BLT_MODE(old_mode));
+            // 缩到原尺寸后放进带 alpha 的分层位图，圆角按覆盖率算 alpha，
+            // 再由 UpdateLayeredWindow 提交（SetWindowRgn 的圆角是硬边的）
+            let layer = layer_surface(w, h);
+            if !layer.is_invalid() {
+                let old_mode = SetStretchBltMode(layer, HALFTONE);
+                let _ = SetBrushOrgEx(layer, 0, 0, None);
+                let _ = StretchBlt(layer, 0, 0, w, h, mdc, 0, 0, w * SS, h * SS, SRCCOPY);
+                SetStretchBltMode(layer, STRETCH_BLT_MODE(old_mode));
+                round_mask(w, h, window_radius(w, h));
+                present_layer(hwnd);
+            }
+            ReleaseDC(None, screen);
 
             EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1823,8 +1995,7 @@ unsafe fn toggle_expanded(hwnd: HWND) {
             h,
             SWP_SHOWWINDOW,
         );
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        apply_round_region(hwnd, w, h);
+        FADE_CUR = 255;
         WIN_W = w;
         WIN_H = h;
 
@@ -1863,8 +2034,7 @@ unsafe fn toggle_expanded(hwnd: HWND) {
             s,
             SWP_SHOWWINDOW,
         );
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 180, LWA_ALPHA);
-        apply_round_region(hwnd, s, s);
+        FADE_CUR = 180;
         WIN_W = s;
         WIN_H = s;
 
@@ -2058,8 +2228,8 @@ impl Toolbar {
             )?;
             TOOLBAR_HWND = hwnd.0 as usize;
             // 收纳态半透明（与 toggle_expanded 收起时一致）
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), 180, LWA_ALPHA);
-            apply_round_region(hwnd, s, s);
+            FADE_CUR = 180;
+            FADE_TARGET = 180;
 
             ShowWindow(hwnd, SW_SHOW);
             SetWindowPos(

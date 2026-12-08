@@ -389,10 +389,11 @@ unsafe extern "system" fn canvas_wndproc(
             let tool = (*state_ptr).borrow().tool;
             match tool {
                 Tool::Eraser => {
-                    // 只擦像素，不删图元：记一笔擦除路径，重绘时按它把像素抹成透明
-                    let r = {
+                    // 只擦像素，不删图元：记一笔擦除路径，重绘时按它把像素抹成透明；
+                    // 同时记下当前图元数量，之后新画的图形不会被这笔擦除误伤
+                    let (r, after) = {
                         let st = (*state_ptr).borrow();
-                        (st.width * 2.0).max(12.0)
+                        ((st.width * 2.0).max(12.0), st.shapes.len())
                     };
                     {
                         let st = (*state_ptr).borrow();
@@ -400,7 +401,7 @@ unsafe extern "system" fn canvas_wndproc(
                         // 撤销时整笔擦除会一起回退，图元重新显形。
                         crate::history::push_coalesced(&st, crate::history::K_ERASE);
                     }
-                    erase_stroke(r, p);
+                    erase_stroke(r, p, after);
                     request_repaint(hwnd);
                 }
                 // 收纳态的 tool 是 None（不是 Select），两者都按「选择 / 编辑」处理，
@@ -654,11 +655,11 @@ unsafe extern "system" fn canvas_wndproc(
             }
             match tool {
                 Tool::Eraser => {
-                    let r = {
+                    let (r, after) = {
                         let st = (*state_ptr).borrow();
-                        (st.width * 2.0).max(12.0)
+                        ((st.width * 2.0).max(12.0), st.shapes.len())
                     };
-                    erase_stroke(r, p);
+                    erase_stroke(r, p, after);
                     request_repaint(hwnd);
                 }
                 Tool::None | Tool::Select => {
@@ -1534,9 +1535,24 @@ pub fn repaint(hwnd: HWND) {
         }
         if !state_ptr.is_null() {
             let st = (*state_ptr).borrow();
-            for sh in &st.shapes {
+            // 擦除重放要「按时间顺序」夹在图元之间：某一笔画完之后才擦的孔，
+            // 只能作用在它之前就存在的图元上，之后新画的图形要能盖在上面。
+            // 不然擦过的位置会变成永久透明，后画的线在那里直接消失。
+            let bg_now = if CLICK_THROUGH || watermark_layer {
+                BG_RGB
+            } else {
+                BG_PIXEL
+            };
+            let mut ei = 0usize;
+            // 空画布上就擦过的记录（after = 0）先打掉，它们作用不到任何图元
+            ei = punch_due_erasures(f, bg_now, ei, 0);
+            for (i, sh) in st.shapes.iter().enumerate() {
                 render_one(f, sh);
+                ei = punch_due_erasures(f, bg_now, ei, i + 1);
             }
+            // 图元被删掉 / 撤销变少时，`after` 已经超过总数的记录没有作用对象了，
+            // 保持不打孔——否则会变成满屏透明洞。
+            let _ = ei;
             // 选中框
             if let Some(idx) = SELECTED {
                 if idx < st.shapes.len() {
@@ -1628,15 +1644,8 @@ pub fn repaint(hwnd: HWND) {
         }
 
         f.fix_alpha();
-        // 橡皮擦：图元已经画完了，把擦过的位置改成透明——图元还在，只是看不见
-        apply_erasures(
-            f,
-            if CLICK_THROUGH || watermark_layer {
-                BG_RGB
-            } else {
-                BG_PIXEL
-            },
-        );
+        // 擦除孔已经在上面的图元循环里按时间顺序打好了（见 punch_due_erasures），
+        // 这里不再整屏重放，免得把后画的图形也一起抹掉。
         f.present(hwnd);
     }
     // 画布和工具条都在 TOPMOST 带里，任何一次重排（比如文字框被销毁）
@@ -3499,6 +3508,9 @@ fn erase_at(st: &mut AppState, p: Point) {
 pub struct EraseStroke {
     pub pts: Vec<(f32, f32)>,
     pub r: f32,
+    /// 这一笔开始擦的时候已经画了多少个图元。重绘时按这个数分段打孔：
+    /// 只擦「擦的时候已经存在的图元」，擦完之后新画的图形不受影响。
+    pub after: usize,
 }
 
 static mut ERASURES: Vec<EraseStroke> = Vec::new();
@@ -3528,12 +3540,13 @@ pub fn erasing() -> bool {
     unsafe { ERASE_CUR != usize::MAX }
 }
 
-fn erase_stroke(r: f32, p: Point) {
+fn erase_stroke(r: f32, p: Point, after: usize) {
     unsafe {
         if ERASE_CUR == usize::MAX {
             ERASURES.push(EraseStroke {
                 pts: vec![(p.x, p.y)],
                 r,
+                after,
             });
             ERASE_CUR = ERASURES.len() - 1;
         } else if let Some(s) = ERASURES.last_mut() {
@@ -3556,39 +3569,57 @@ fn erase_stroke_end() {
     }
 }
 
-/// 把已记录的擦除笔画重放到帧缓冲上（每次整屏重绘都要跑一遍）。
+/// 按时间顺序把「到本轮已画图元数 drawn 为止该生效的」擦除孔打上去，
+/// 返回下一笔还没打孔的擦除下标。
+///
+/// 图元按顺序一个个画，画到第 drawn 个时，把 `after <= drawn` 的擦除记录
+/// 依次打孔——也就是只擦它当时已经存在的那些图元。这样：
+/// - 擦过的位置后面再画别的东西，新图形照常显示，不会是个透明洞；
+/// - 撤销把旧图元恢复回来时，孔又会重新落回那些旧图元上。
+unsafe fn punch_due_erasures(f: &Frame, bg: u32, mut ei: usize, drawn: usize) -> usize {
+    let mut started = false;
+    while ei < ERASURES.len() {
+        if ERASURES[ei].after > drawn {
+            break;
+        }
+        if !started {
+            // GDI 的绘制是攒批的，直接改 DIB 像素之前必须先落盘
+            f.flush();
+            started = true;
+        }
+        apply_erase_one(f, bg, &ERASURES[ei]);
+        ei += 1;
+    }
+    ei
+}
+
+/// 把一笔擦除笔画重放到帧缓冲上：沿路径打一串圆孔。
 ///
 /// 直接改 DIB 像素：图元照常画出来，再把擦过的地方按背景色抹掉，
 /// 于是「图元还在、只是看不见」——撤销时把这条记录去掉，内容自然回来。
-unsafe fn apply_erasures(f: &Frame, bg: u32) {
-    if ERASURES.is_empty() {
-        return;
-    }
-    f.flush();
+unsafe fn apply_erase_one(f: &Frame, bg: u32, s: &EraseStroke) {
     let w = f.w as usize;
     let h = f.h as usize;
     let px = f.pixels();
-    for s in ERASURES.iter() {
-        let rad = s.r;
-        let rad2 = rad * rad;
-        let step = (rad * 0.6).max(1.0);
-        // 相邻两点之间线性插值，快速拖动也不会留下断续的圆点
-        let mut prev: Option<(f32, f32)> = None;
-        for &(x, y) in s.pts.iter() {
-            if let Some((px0, py0)) = prev {
-                let dx = x - px0;
-                let dy = y - py0;
-                let len = (dx * dx + dy * dy).sqrt();
-                let n = (len / step).ceil() as i32;
-                for i in 0..=n {
-                    let t = if n == 0 { 0.0 } else { i as f32 / n as f32 };
-                    punch(px, w, h, px0 + dx * t, py0 + dy * t, rad2, bg);
-                }
-            } else {
-                punch(px, w, h, x, y, rad2, bg);
+    let rad = s.r;
+    let rad2 = rad * rad;
+    let step = (rad * 0.6).max(1.0);
+    // 相邻两点之间线性插值，快速拖动也不会留下断续的圆点
+    let mut prev: Option<(f32, f32)> = None;
+    for &(x, y) in s.pts.iter() {
+        if let Some((px0, py0)) = prev {
+            let dx = x - px0;
+            let dy = y - py0;
+            let len = (dx * dx + dy * dy).sqrt();
+            let n = (len / step).ceil() as i32;
+            for i in 0..=n {
+                let t = if n == 0 { 0.0 } else { i as f32 / n as f32 };
+                punch(px, w, h, px0 + dx * t, py0 + dy * t, rad2, bg);
             }
-            prev = Some((x, y));
+        } else {
+            punch(px, w, h, x, y, rad2, bg);
         }
+        prev = Some((x, y));
     }
 }
 
