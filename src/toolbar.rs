@@ -219,7 +219,7 @@ fn tip_for_action(a: Action) -> Option<&'static str> {
         Action::Redo => "重做｜把刚撤销的那一步再做回来",
         Action::Clear => "清空｜清掉屏幕上所有图元",
         Action::Select => "选择｜点选图元后可拖动、缩放",
-        Action::Update => "新版本｜点击用浏览器打开下载页",
+        Action::Update => "新版本｜点击用浏览器打开下载页（提取码 9527）",
         Action::Separator => return None,
     })
 }
