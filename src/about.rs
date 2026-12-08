@@ -6,7 +6,6 @@
 // 所有尺寸都写成 96 DPI 下的「基准值」，实际绘制时乘以 SCALE，
 // 这样在 125% / 150% 缩放下窗口和文字不会被系统拉伸变糊。
 
-#![allow(dead_code)]
 
 use std::ptr;
 
@@ -35,7 +34,6 @@ const BASE_DIV_Y: i32 = 116;
 const BASE_HINT_H: i32 = 20;
 const BASE_HINT_W: i32 = 60; // 提示文字框宽：足够完整放下 4 个汉字
 
-const WEB_URL: &str = "https://screenmarker.9niu.top/";
 
 static mut ABOUT_HWND: usize = 0;
 static mut WEB_HOVER: bool = false;

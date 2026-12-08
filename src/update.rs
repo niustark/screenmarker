@@ -13,7 +13,6 @@
 //   * 下载页地址来自远端 version.json 的 url 字段，不写死在 exe 里，
 //     这样以后换下载站（蓝奏云 / GitHub / 官网）不用重新发版
 
-#![allow(dead_code)]
 
 use std::sync::Mutex;
 use std::time::Duration;

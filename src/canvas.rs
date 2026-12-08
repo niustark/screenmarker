@@ -7,7 +7,7 @@
 //   4. Frame::fix_alpha     —— 画过的像素提升为不透明
 //   5. Frame::present       —— UpdateLayeredWindow 提交（逐像素 alpha）
 
-#![allow(dead_code)]
+
 
 use crate::frame::{Frame, BG_PIXEL, BG_RGB, MAGIC};
 use crate::render::*;
@@ -3309,25 +3309,6 @@ pub fn resize_magnifier(up: bool) {
     }
 }
 
-/// 当前选中的圆形图元类型：0 = 没有，1 = 放大镜，2 = 聚光灯。
-/// 滚轮要靠它决定「调范围还是调倍率」。
-pub fn selected_circle() -> u8 {
-    unsafe {
-        let Some(i) = SELECTED else {
-            return 0;
-        };
-        let sp = st_ptr();
-        if sp.is_null() {
-            return 0;
-        }
-        match (*sp).borrow().shapes.get(i) {
-            Some(Shape::Magnifier { .. }) => 1,
-            Some(Shape::Spotlight { .. }) => 2,
-            _ => 0,
-        }
-    }
-}
-
 /// 滚轮调放大镜的放大倍率（Ctrl + 滚轮）
 pub fn zoom_magnifier(up: bool) {
     let sp = st_ptr();
@@ -3736,24 +3717,6 @@ pub fn finalize_pending() {
         POLY_RUBBER = None;
     }
     finalize_poly(&mut st);
-}
-
-fn erase_at(st: &mut AppState, p: Point) {
-    let r = (st.width * 2.0).max(12.0);
-    // 一次按下 / 一路划过去都只算一步：先看这一下有没有擦到东西，
-    // 擦到了才记历史，空点不产生「按了没反应」的撤销步。
-    if !st.shapes.iter().any(|s| s.erasable() && s.hit(p, r)) {
-        return;
-    }
-    crate::history::push_coalesced(st, crate::history::K_ERASE);
-    let mut i = 0;
-    while i < st.shapes.len() {
-        if st.shapes[i].erasable() && st.shapes[i].hit(p, r) {
-            remove_shape(st, i);
-        } else {
-            i += 1;
-        }
-    }
 }
 
 // ---------- 橡皮擦：只擦像素，不删图元 ----------

@@ -12,7 +12,6 @@
 //   右键 → 展开态：收回主图标；收纳态：直接退出程序
 //   右侧 Ctrl → 全局展开 / 收纳（见 hooks.rs）
 
-#![allow(dead_code)]
 
 use crate::canvas;
 use crate::icons;
@@ -189,7 +188,6 @@ enum Action {
     Undo,
     Redo,
     Clear,
-    Select,
     /// 「发现新版本」横幅（只在有新版本时才出现在布局里）
     Update,
 }
@@ -221,7 +219,6 @@ fn tip_for_action(a: Action) -> Option<&'static str> {
         Action::Undo => "撤销｜回退上一步（绘制 / 删除 / 移动 / 缩放 / 改色）",
         Action::Redo => "重做｜把刚撤销的那一步再做回来",
         Action::Clear => "清空｜清掉屏幕上所有图元",
-        Action::Select => "选择｜点选图元后可拖动、缩放",
         Action::Update => "新版本｜点击用浏览器打开下载页（提取码 9527）",
         Action::Separator => return None,
     })
@@ -977,9 +974,6 @@ unsafe fn paint_item(
                     icon_rect(r, s),
                     if hov { icons::ACTIVE } else { icons::NORMAL },
                 );
-            }
-            Action::Select => {
-                // 按钮已删除，这里不再会有实例（枚举保留以兼容旧状态）
             }
         }
     }
@@ -1983,22 +1977,6 @@ unsafe fn apply_action(hwnd: HWND, act: Action, state_ptr: *const RefCell<AppSta
             canvas::reset_shape_indices();
             // 图元清光了，放大镜底片也放掉
             canvas::drop_snapshot();
-        }
-        Action::Select => {
-            // 只进不退：点它一定是"进入选择模式并显示画布"，
-            // 再点一次就退出的话，屏幕上的图案会突然消失（之前就是这个体验）
-            canvas::finalize_pending();
-            crate::textedit::commit_text_open();
-            let prev_tool = (*state_ptr).borrow().tool;
-            (*state_ptr).borrow_mut().tool = Tool::Select;
-            if prev_tool == Tool::Watermark {
-                crate::textedit::cancel_watermark_open();
-            }
-            canvas::drop_empty_text();
-            if !canvas_hwnd.is_invalid() {
-                canvas::show_canvas(canvas_hwnd);
-                raise_above_canvas(hwnd);
-            }
         }
     }
     // 点主图标 = 刚收进主图标，画面已经提交过了，别再整屏重绘一次：

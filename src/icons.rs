@@ -3,11 +3,9 @@
 // 设计风格：极简线性、深灰描边、选中时变红。所有坐标都按 24×24 的逻辑网格书写，
 // 再按按钮实际尺寸缩放，这样换 DPI 或改按钮大小都不用重写路径。
 
-#![allow(dead_code)]
 
 use crate::shape::Tool;
 
-use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 
@@ -168,43 +166,6 @@ impl G {
         }
     }
 
-    /// 用文字画图标（序号里的「1」）
-    fn glyph(&self, s: &str, cx: f32, cy: f32, size: f32, col: COLORREF) {
-        unsafe {
-            let font = CreateFontW(
-                -self.lw(size),
-                0,
-                0,
-                0,
-                700,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                0,
-                0,
-                0,
-                0,
-                w!("Arial"),
-            );
-            let old = SelectObject(self.hdc, HGDIOBJ(font.0));
-            SetBkMode(self.hdc, TRANSPARENT);
-            SetTextColor(self.hdc, col);
-            let mut wide: Vec<u16> = s.encode_utf16().collect();
-            wide.push(0);
-            let p1 = self.p(cx - 6.0, cy - 6.0);
-            let p2 = self.p(cx + 6.0, cy + 6.0);
-            let mut rr = RECT {
-                left: p1.x,
-                top: p1.y,
-                right: p2.x,
-                bottom: p2.y,
-            };
-            DrawTextW(self.hdc, &mut wide, &mut rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(self.hdc, old);
-            DeleteObject(HGDIOBJ(font.0));
-        }
-    }
 }
 
 /// 一个小圆点（折线顶点用）

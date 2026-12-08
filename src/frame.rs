@@ -10,7 +10,6 @@
 //   绘制出的像素 alpha = 255 —— 完全不透明；
 //   半透明图形（荧光笔/水印/聚光灯）alpha 取 100~160，由 convert_magic 写入。
 
-#![allow(dead_code)]
 
 use std::ptr;
 

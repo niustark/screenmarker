@@ -6,7 +6,6 @@
 //      旧的 log(&format!(...)) 会先拼好字符串再进函数判断开关，滚轮每格都白干。
 //   2) 文件句柄进程内复用，不再每条日志 open/append/close 一次。
 
-#![allow(dead_code)]
 
 use std::fs::File;
 use std::io::Write;

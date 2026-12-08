@@ -9,7 +9,6 @@
 //!   * 栈内「笔迹顶点」总数另有 [`MAX_POINTS`] 上限，满屏手绘也顶不爆内存；
 //!   * 马赛克的 pixmap 用 Rc 共享（见 shape.rs），克隆快照不复制那几 MB 像素。
 
-#![allow(dead_code)]
 
 use crate::shape::{AppState, Shape};
 use std::ptr::addr_of_mut;

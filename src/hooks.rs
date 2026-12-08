@@ -4,7 +4,6 @@
 // 持续泵消息。这里钩子在主线程安装，Qt/Win32 主消息循环天然满足这一点，
 // 不能再另开后台线程 GetMessageW（那样回调反而收不到）。
 
-#![allow(dead_code)]
 
 use crate::canvas;
 use crate::shape::AppState;

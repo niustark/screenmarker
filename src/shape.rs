@@ -1,6 +1,5 @@
 // 图形数据模型：所有可在画布上绘制的图形，以及全局状态管理。
 
-#![allow(dead_code)]
 
 use std::rc::Rc;
 
@@ -66,9 +65,6 @@ impl Color {
     pub fn with_alpha(self, a: u8) -> Self {
         Color((self.0 & 0x00FF_FFFF) | ((a as u32) << 24))
     }
-    pub fn alpha(self) -> u8 {
-        (self.0 >> 24) as u8
-    }
     pub fn red(self) -> u8 {
         (self.0 >> 16) as u8
     }
@@ -81,9 +77,7 @@ impl Color {
 }
 
 pub const COLOR_RED: Color = Color(0xFF_FF4D4F);
-pub const COLOR_BLUE: Color = Color(0xFF_0A84FF);
 pub const COLOR_WHITE: Color = Color(0xFF_FFFFFF);
-pub const COLOR_BLACK: Color = Color(0xFF_000000);
 
 // ---------- 工具类型 ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,11 +177,6 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// 是否可被橡皮擦删除（聚光灯/水印是整屏效果，不进橡皮擦范围）
-    pub fn erasable(&self) -> bool {
-        !matches!(self, Shape::Spotlight { .. } | Shape::Watermark { .. })
-    }
-
     /// 是否可被「选择/移动」选中
     pub fn selectable(&self) -> bool {
         !matches!(self, Shape::Watermark { .. })

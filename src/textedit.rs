@@ -8,7 +8,6 @@
 //   输入框内右键            → 提交并关闭，工具切回「选择」，文字处于可选中态
 //   文字为空                → 删除该文字框（含输入框本身）
 
-#![allow(dead_code)]
 
 use crate::render::measure_text_box;
 use crate::shape::*;

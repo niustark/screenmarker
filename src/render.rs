@@ -5,9 +5,7 @@
 //   再由 Frame::convert_magic 把占位色整块替换成「真色 + 指定 alpha」。
 //   Renderer::with_override 就是用来切换成占位色绘制的。
 
-#![allow(dead_code)]
 
-use crate::frame::MAGIC;
 use crate::shape::*;
 use std::cell::RefCell;
 use windows::core::*;
@@ -29,14 +27,6 @@ impl Renderer {
         Renderer {
             hdc,
             over: Some(rgb),
-        }
-    }
-
-    /// 用当前工具条统一的占位色构造
-    pub fn magic(hdc: HDC) -> Self {
-        Renderer {
-            hdc,
-            over: Some(MAGIC),
         }
     }
 
@@ -105,16 +95,6 @@ impl Renderer {
         }
     }
 
-    fn fill_rect(&self, b: HBRUSH, r: Rect) {
-        unsafe {
-            let old = SelectObject(self.hdc, HGDIOBJ(b.0));
-            let op = SelectObject(self.hdc, GetStockObject(NULL_PEN));
-            Rectangle(self.hdc, r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32);
-            SelectObject(self.hdc, op);
-            SelectObject(self.hdc, old);
-        }
-    }
-
     fn polyline(&self, pen: HPEN, points: &[Point]) {
         if points.len() < 2 {
             return;
@@ -150,18 +130,6 @@ impl Renderer {
             Polygon(self.hdc, &pts);
             SelectObject(self.hdc, op);
             SelectObject(self.hdc, old);
-        }
-    }
-
-    fn dashed_rect(&self, r: Rect, c: Color) {
-        unsafe {
-            let pen = CreatePen(PS_DOT, 1, Self::gdi_color(self.col(c)));
-            let old = SelectObject(self.hdc, HGDIOBJ(pen.0));
-            let ob = SelectObject(self.hdc, GetStockObject(NULL_BRUSH));
-            Rectangle(self.hdc, r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32);
-            SelectObject(self.hdc, ob);
-            SelectObject(self.hdc, old);
-            DeleteObject(HGDIOBJ(pen.0));
         }
     }
 
@@ -1060,11 +1028,6 @@ pub fn pixelate(data: &[u8], w: i32, h: i32, block: i32) -> Vec<u8> {
         by += block;
     }
     out
-}
-
-/// 给画布用的占位色（与 frame 模块保持一致）
-pub fn magic_rgb() -> (u8, u8, u8) {
-    MAGIC
 }
 
 // ---------- 几何辅助 ----------
