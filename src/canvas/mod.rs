@@ -275,6 +275,10 @@ unsafe extern "system" fn canvas_wndproc(
             }
             // 已经开始在画布上动手了，还没到点的「右 Ctrl 延迟收起」作废
             cancel_collapse_timer();
+            // 左键起笔一定是实线笔迹：清掉可能残留的「右键虚线」标记
+            unsafe {
+                DASH_STROKE = false;
+            }
             let p = point_of(lparam);
             crate::dbg::logf!(
                 "canvas 收到按下 p=({:.0},{:.0}) tool={:?}",
@@ -874,10 +878,58 @@ unsafe extern "system" fn canvas_wndproc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            crate::hooks::note_our_window_clicked();
+            if state_ptr.is_null() {
+                return LRESULT(0);
+            }
+            cancel_collapse_timer();
+            let p = point_of(lparam);
+            let tool = (*state_ptr).borrow().tool;
+            // 画笔工具：右键在空白处按下 = 起一笔虚线（按住 Shift 就是一条直虚线，
+            // 复用 update_draw 里「Shift 只留起点+当前点」的逻辑）。
+            // 右键落在已有图元上时不抢：仍交给 RBUTTONUP 去删那一个图元。
+            if tool == Tool::Pen && !crate::textedit::is_typing() && CURRENT_POLY.is_empty() {
+                let hit = {
+                    let st = (*state_ptr).borrow();
+                    hit_shape(&st.shapes, p)
+                };
+                if hit.is_none() {
+                    crate::dbg::logf!("canvas 右键起笔 虚线 p=({:.0},{:.0})", p.x, p.y);
+                    SetCapture(hwnd);
+                    unsafe {
+                        DASH_STROKE = true;
+                    }
+                    let mut st = (*state_ptr).borrow_mut();
+                    begin_draw(&mut st, p);
+                }
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             crate::hooks::note_our_window_clicked();
             if state_ptr.is_null() {
                 return LRESULT(0);
+            }
+            let p = point_of(lparam);
+            // 0) 右键拖出的虚线笔迹：松手就落定这一笔，工具仍留在画笔上，
+            //    不删图元、不退出工具。只点了一下右键（没拖过阈值）时不拦截，
+            //    继续走下面原来的「右键退出工具」语义。
+            if unsafe { DASH_STROKE } {
+                unsafe {
+                    DASH_STROKE = false;
+                }
+                cancel_pending_repaint(hwnd);
+                let had = unsafe { CURRENT_DRAWING.is_some() };
+                {
+                    let mut st = (*state_ptr).borrow_mut();
+                    end_draw(&mut st, p);
+                }
+                ReleaseCapture();
+                if had {
+                    repaint(hwnd);
+                    return LRESULT(0);
+                }
             }
             // 1) 折线正在画：右键 = 收尾，并选中刚画的那条。
             //    注意：折线最后一段是「最后一个顶点 → 光标」的橡皮筋，右键收尾时

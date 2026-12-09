@@ -79,7 +79,7 @@ pub(crate) enum Action {
 pub(crate) fn tip_for_action(a: Action) -> Option<&'static str> {
     Some(match a {
         Action::Tool(t) => match t {
-            Tool::Pen => "画笔｜自由手绘线条，按住拖动才生成，单击不落点",
+            Tool::Pen => "画笔｜拖动自由手绘，Shift+拖动画直线；右键拖动画虚线，Shift+右键画直虚线",
             Tool::Highlighter => "荧光笔｜半透明划重点，按住拖动才生成",
             Tool::Rectangle => "矩形｜拖动画方框，按住 Shift 画正方形",
             Tool::Ellipse => "圆｜拖动画椭圆，按住 Shift 画正圆",

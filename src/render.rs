@@ -306,6 +306,7 @@ impl Renderer {
                 color,
                 width,
                 alpha,
+                dashed,
             } => {
                 if points.len() < 2 {
                     return None;
@@ -314,14 +315,24 @@ impl Renderer {
                 // 边缘就是「占位色 → 背景色」的混合，正好能被 convert_magic
                 // 解成覆盖率，得到平滑的半透明边缘；不走的话宽笔画是一圈台阶。
                 let aa_stroke = aa_ok || self.over == Some(crate::frame::MAGIC);
+                let (on, off) = Self::dash_pattern(*width);
                 if aa_stroke {
                     if let Some(g) = aa::G::new(self.hdc) {
-                        g.stroke(points, self.col(*color), *width);
+                        if *dashed {
+                            g.dashed_stroke(points, self.col(*color), *width, on, off);
+                        } else {
+                            g.stroke(points, self.col(*color), *width);
+                        }
                         return Some((sh.bbox(), *color));
                     }
                 }
+                // 兜底（GDI+ 不可用）：GDI 手画短段拼虚线，同样按 override / alpha 上色
                 let pen = self.pen(color.with_alpha(*alpha), *width as i32);
-                self.polyline(pen, points);
+                if *dashed {
+                    self.dashed_path_with(pen, points, on, off);
+                } else {
+                    self.polyline(pen, points);
+                }
                 unsafe {
                     DeleteObject(HGDIOBJ(pen.0));
                 }
@@ -688,10 +699,19 @@ impl Renderer {
     /// 沿折线路径画虚线：on 段实、off 段空，按累计长度切换。
     /// 手动画短段而不用 PS_DOT：线宽 > 1 时 GDI 的点状笔画不出整齐的短划线。
     pub fn dashed_path(&self, pts: &[Point], color: Color, width: f32, on: f32, off: f32) {
+        let pen = self.pen_raw(color, width as i32);
+        self.dashed_path_with(pen, pts, on, off);
+        unsafe {
+            DeleteObject(HGDIOBJ(pen.0));
+        }
+    }
+
+    /// dashed_path 的「画笔自己给」版本：调用方负责建笔和释放，
+    /// 这样半透明 / override 模式下也能用（pen_raw 会绕过占位色）。
+    fn dashed_path_with(&self, pen: HPEN, pts: &[Point], on: f32, off: f32) {
         if pts.len() < 2 {
             return;
         }
-        let pen = self.pen_raw(color, width as i32);
         let mut acc = 0.0f32;
         let mut drawing = true;
         for w in pts.windows(2) {
@@ -720,9 +740,12 @@ impl Renderer {
                 }
             }
         }
-        unsafe {
-            DeleteObject(HGDIOBJ(pen.0));
-        }
+    }
+
+    /// 虚线笔迹的 on/off 长度：跟着线宽走，粗笔画不会因为短划线太密糊成实线。
+    pub fn dash_pattern(width: f32) -> (f32, f32) {
+        let on = (width * 2.4).max(9.0);
+        (on, (on * 0.62).max(6.0))
     }
 
     /// 虚线直线段（折线工具的「下一点还没落定」预览用）
@@ -1208,8 +1231,71 @@ pub mod aa {
             }
         }
 
-        pub fn rect(&self, r: Rect, color: Color, width: f32) {
+        /// 抗锯齿虚线：按累计长度把路径切成 on/off 交替的短段，每段单独描边
+        /// （圆头端点），线宽再大也是整齐的短划线，不会像 PS_DOT 那样糊成实线。
+        pub fn dashed_stroke(&self, pts: &[Point], color: Color, width: f32, on: f32, off: f32) {
+            if pts.len() < 2 {
+                return;
+            }
             let Some(p) = Pen::new(color, width) else {
+                return;
+            };
+            let mut runs: Vec<Vec<PointF>> = Vec::new();
+            let mut cur: Vec<PointF> = Vec::new();
+            let mut acc = 0.0f32;
+            let mut lit = true;
+            for w in pts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+                if len <= 0.001 {
+                    continue;
+                }
+                let (dx, dy) = ((b.x - a.x) / len, (b.y - a.y) / len);
+                let mut t = 0.0f32;
+                while t < len - 0.001 {
+                    let seg = if lit { on } else { off };
+                    let step = (seg - acc).min(len - t);
+                    if step <= 0.0 {
+                        break;
+                    }
+                    let q0 = PointF {
+                        X: a.x + dx * t,
+                        Y: a.y + dy * t,
+                    };
+                    let q1 = PointF {
+                        X: a.x + dx * (t + step),
+                        Y: a.y + dy * (t + step),
+                    };
+                    if lit {
+                        if cur.is_empty() {
+                            cur.push(q0);
+                        }
+                        cur.push(q1);
+                    }
+                    t += step;
+                    acc += step;
+                    if acc >= seg - 0.001 {
+                        acc = 0.0;
+                        if lit && !cur.is_empty() {
+                            runs.push(std::mem::take(&mut cur));
+                        }
+                        lit = !lit;
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                runs.push(cur);
+            }
+            unsafe {
+                for r in &runs {
+                    if r.len() >= 2 {
+                        let _ = GdipDrawLines(self.0, p.0, r.as_ptr(), r.len() as i32);
+                    }
+                }
+            }
+        }
+
+        pub fn rect(&self, r: Rect, color: Color, width: f32) {            let Some(p) = Pen::new(color, width) else {
                 return;
             };
             unsafe {

@@ -108,6 +108,8 @@ pub enum Shape {
         color: Color,
         width: f32,
         alpha: u8, // 荧光笔用半透明
+        /// 虚线笔迹（画笔工具按住右键拖动时置 true）
+        dashed: bool,
     },
     Rect {
         rect: Rect,

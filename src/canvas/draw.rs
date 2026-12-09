@@ -10,6 +10,9 @@ pub(crate) static mut DRAW_START: Option<Point> = None;
 pub(crate) const FREEHAND_MIN_DRAG: f32 = 4.0;
 /// 折线橡皮筋：光标位置，用来画「上一个顶点 → 光标」的预览线
 pub(crate) static mut POLY_RUBBER: Option<Point> = None;
+/// 本次笔迹是不是「右键拖出来的虚线」。画笔工具按住右键开始一笔时置 true，
+/// 松手（及任何别的工具按下左键）就清掉。
+pub(crate) static mut DASH_STROKE: bool = false;
 
 pub(crate) fn begin_draw(st: &mut AppState, p: Point) {
     unsafe {
@@ -139,6 +142,8 @@ pub(crate) fn update_draw(st: &mut AppState, p: Point) {
                         color: st.color,
                         width,
                         alpha,
+                        // 右键起笔 = 虚线（Shift + 右键则是一条直虚线，见下面 update）
+                        dashed: DASH_STROKE,
                     });
                 }
             }
