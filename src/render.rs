@@ -368,7 +368,35 @@ impl Renderer {
                 p2,
                 color,
                 width,
+                dashed,
             } => {
+                // 虚线箭头：杆按虚线走（抗锯齿），箭头三角保持实心，
+                // 这样指向依然清楚，也不会因为虚线把箭头也切碎。
+                if *dashed {
+                    let Some((bx, by, tri)) = arrow_geom(*p1, *p2, *width) else {
+                        return None;
+                    };
+                    let (on, off) = Self::dash_pattern(*width);
+                    let shaft = [*p1, Point::new(bx, by)];
+                    if aa_ok {
+                        if let Some(g) = aa::G::new(self.hdc) {
+                            g.dashed_stroke(&shaft, *color, *width, on, off);
+                            g.fill_poly(&tri, *color);
+                            return Some((sh.bbox(), *color));
+                        }
+                    }
+                    let pen = self.pen(*color, *width as i32);
+                    self.dashed_path_with(pen, &shaft, on, off);
+                    unsafe {
+                        DeleteObject(HGDIOBJ(pen.0));
+                    }
+                    let b = self.brush(*color);
+                    self.polygon(b, &tri);
+                    unsafe {
+                        DeleteObject(HGDIOBJ(b.0));
+                    }
+                    return None;
+                }
                 if aa_ok {
                     if let Some(g) = aa::G::new(self.hdc) {
                         if self.arrow_aa(&g, *p1, *p2, *color, *width) {

@@ -886,10 +886,14 @@ unsafe extern "system" fn canvas_wndproc(
             cancel_collapse_timer();
             let p = point_of(lparam);
             let tool = (*state_ptr).borrow().tool;
-            // 画笔工具：右键在空白处按下 = 起一笔虚线（按住 Shift 就是一条直虚线，
-            // 复用 update_draw 里「Shift 只留起点+当前点」的逻辑）。
+            // 画笔 / 箭头工具：右键在空白处按下 = 起一笔虚线（画笔是自由虚线，
+            // 箭头是虚线箭头；按住 Shift 时画笔那条复用 update_draw 里
+            // 「只留起点+当前点」的逻辑，画成直虚线）。
             // 右键落在已有图元上时不抢：仍交给 RBUTTONUP 去删那一个图元。
-            if tool == Tool::Pen && !crate::textedit::is_typing() && CURRENT_POLY.is_empty() {
+            if matches!(tool, Tool::Pen | Tool::Arrow)
+                && !crate::textedit::is_typing()
+                && CURRENT_POLY.is_empty()
+            {
                 let hit = {
                     let st = (*state_ptr).borrow();
                     hit_shape(&st.shapes, p)
@@ -920,13 +924,16 @@ unsafe extern "system" fn canvas_wndproc(
                     DASH_STROKE = false;
                 }
                 cancel_pending_repaint(hwnd);
-                let had = unsafe { CURRENT_DRAWING.is_some() };
-                {
+                // 有的工具（箭头）按下当刻就建了临时图形，长度不够会被 end_draw 丢掉，
+                // 所以「有没有真的落定」按 shapes 数量变化判断，而不是看 CURRENT_DRAWING。
+                let (before, after) = {
                     let mut st = (*state_ptr).borrow_mut();
+                    let before = st.shapes.len();
                     end_draw(&mut st, p);
-                }
+                    (before, st.shapes.len())
+                };
                 ReleaseCapture();
-                if had {
+                if after > before {
                     repaint(hwnd);
                     return LRESULT(0);
                 }

@@ -84,7 +84,7 @@ pub(crate) fn tip_for_action(a: Action) -> Option<&'static str> {
             Tool::Rectangle => "矩形｜拖动画方框，按住 Shift 画正方形",
             Tool::Ellipse => "圆｜拖动画椭圆，按住 Shift 画正圆",
             Tool::Text => "文字｜点击输入，回车确认，可接着写下一处",
-            Tool::Arrow => "箭头｜拖出带箭头的指向线",
+            Tool::Arrow => "箭头｜拖出带箭头的指向线；右键拖动画虚线箭头",
             Tool::Polyline => "折线｜连续点击画多段线，双击或右键结束",
             Tool::Wavy => "波浪线｜拖出波浪下划线，适合圈注",
             Tool::Magnifier => "放大镜｜局部放大，滚轮调范围，Ctrl+滚轮调倍率",

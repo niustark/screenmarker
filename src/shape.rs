@@ -126,6 +126,8 @@ pub enum Shape {
         p2: Point,
         color: Color,
         width: f32,
+        /// 虚线箭头（箭头工具按住右键拖动时置 true）：杆虚线、箭头实心
+        dashed: bool,
     },
     Polyline {
         points: Vec<Point>,

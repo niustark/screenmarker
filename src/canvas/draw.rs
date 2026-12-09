@@ -47,6 +47,8 @@ pub(crate) fn begin_draw(st: &mut AppState, p: Point) {
                 p2: p,
                 color: st.color,
                 width: st.width,
+                // 右键起笔 = 虚线箭头（杆虚线、箭头实心）
+                dashed: DASH_STROKE,
             }),
             Tool::Wavy => Some(Shape::Wavy {
                 p1: p,
